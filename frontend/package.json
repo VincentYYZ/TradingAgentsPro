@@ -13,7 +13,7 @@
     "@tailwindcss/postcss": "^4.3.3",
     "@tanstack/react-virtual": "^3.14.11",
     "@vercel/speed-insights": "^2.0.0",
-    "@xyflow/react": "^12.11.6",
+    "@xyflow/react": "^13.1.0",
     "clsx": "^2.1.0",
     "date-fns": "^4.4.0",
     "lightweight-charts": "^5.2.1",
