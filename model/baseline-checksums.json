@@ -1,0 +1,23 @@
+[
+  {
+    "repo": "NeoQuasar/Kronos-base",
+    "file": "/home/ai/data1/Learning/TradingAgents-AShare/model/Kronos-base/model.safetensors",
+    "bytes": 409264008,
+    "sha256": "abff193acab6db1a0368e9773e75799d11403b6d054ee6d5f0a11aeabc5f4b83",
+    "matched_hf_lfs_oid": true
+  },
+  {
+    "repo": "NeoQuasar/Kronos-Tokenizer-base",
+    "file": "/home/ai/data1/Learning/TradingAgents-AShare/model/Kronos-Tokenizer-base/model.safetensors",
+    "bytes": 15842368,
+    "sha256": "59d85f6af76a2c3b8240ea06cb21db4213b4eeca053f246b23e29cf832fc6bee",
+    "matched_hf_lfs_oid": true
+  },
+  {
+    "repo": "amazon/chronos-2",
+    "file": "/home/ai/data1/Learning/TradingAgents-AShare/model/chronos-2/model.safetensors",
+    "bytes": 477930472,
+    "sha256": "ddcda3c7508bf2528087723e98a20707cc04b7f370ae275a9fd88078ddba4f42",
+    "matched_hf_lfs_oid": true
+  }
+]

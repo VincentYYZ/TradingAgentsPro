@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>股票走势与模型</title>
+  <link rel="stylesheet" href="/dashboard-assets/dashboard.css?v=18">
+  <script defer src="/dashboard-assets/chart_rows.js?v=2"></script>
+  <script defer src="/dashboard-assets/dashboard.js?v=22"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="masthead">
+      <div><div class="eyebrow">SUGON / FACTOR OBSERVATORY</div>
+        <h1><strong id="target-name">中科曙光</strong><span>走势与模型</span></h1>
+        <p class="subtitle">把真实价格、同期估计与下一日预测，放在同一张图上。</p>
+        <div class="target-picker">
+          <label for="target-select">切换股票</label>
+          <select id="target-select">
+            <optgroup label="内置模型标的" id="builtin-targets-group">
+              <option value="sh603019" data-name="中科曙光">中科曙光 · 603019</option>
+              <option value="sz002594" data-name="比亚迪">比亚迪 · 002594</option>
+              <option value="sz002475" data-name="立讯精密">立讯精密 · 002475</option>
+            </optgroup>
+            <optgroup label="自选保存股票" id="custom-targets-group" hidden></optgroup>
+          </select>
+          <button type="button" class="secondary vp-mini-btn" id="add-stock-btn">+ 添加股票</button>
+          <button type="button" class="secondary vp-mini-btn" id="del-stock-btn" hidden title="从自选列表移除当前股票">移除</button>
+          <div class="index-quick-btns" id="index-quick-btns" role="group" aria-label="指数量价关系切换">
+            <button type="button" class="secondary vp-mini-btn" data-index="sh000001">上证指数</button>
+            <button type="button" class="secondary vp-mini-btn" data-index="sz399001">深证成指</button>
+            <button type="button" class="secondary vp-mini-btn" data-index="sz399006">创业板指</button>
+            <button type="button" class="secondary vp-mini-btn" data-index="sz399317" title="国证A指，覆盖沪深京全部A股">全A指数</button>
+            <button type="button" class="secondary vp-mini-btn" data-index="sh000688">科创50</button>
+            <button type="button" class="secondary vp-mini-btn" data-index="sh000300">沪深300</button>
+            <button type="button" class="secondary vp-mini-btn" data-index="sh000016">上证50</button>
+            <button type="button" class="secondary vp-mini-btn" data-index="sh000852">中证1000</button>
+          </div>
+          <span>独立因子池 · 独立训练 · 独立验证</span>
+        </div>
+        <div class="add-stock-bar" id="add-stock-bar" hidden>
+          <input type="text" id="add-stock-name" placeholder="输入股票名称，如 江化微 / 新易盛 / 曙光" aria-label="股票名称">
+          <input type="text" id="add-stock-code" placeholder="代码（可选）" aria-label="股票代码（可选）">
+          <button type="button" class="vp-query-btn" id="add-stock-save">保存并切换</button>
+          <button type="button" class="secondary vp-mini-btn" id="add-stock-cancel">取消</button>
+          <span class="add-stock-msg" id="add-stock-msg" hidden></span>
+          <div class="add-stock-cands" id="add-stock-cands" hidden></div>
+        </div>
+      </div>
+      <nav><a href="/">参数分析</a><a id="optimization-link" href="/optimization">组合实验报告 ↗</a></nav>
+    </header>
+
+    <section class="toolbar" aria-label="行情刷新">
+      <div class="market"><span class="dot"></span><strong id="market">读取本地历史…</strong>
+        <span id="quote-time">尚未获取最新行情</span></div>
+      <div class="controls">
+        <label for="auto-refresh">自动刷新</label>
+        <select id="auto-refresh"><option value="0">关闭</option><option value="30" selected>每30秒</option>
+          <option value="60">每60秒</option></select>
+        <button class="secondary" id="sync" type="button">同步完整日线</button>
+        <button id="refresh" type="button"><span id="refresh-icon">↻</span> <span id="refresh-label">刷新最新行情</span></button>
+      </div>
+    </section>
+    <div id="status-line" role="status" aria-live="polite"><span id="status">正在加载历史曲线和最新行情。</span><span id="auto-status"></span></div>
+    <div id="error" class="error" role="alert" hidden></div>
+    <div id="warnings" class="warning" hidden></div>
+
+    <section class="panel intraday-panel" id="intraday-panel" aria-label="分钟级K线与量价关系">
+      <div class="panel-heading intraday-heading">
+        <div>
+          <div class="eyebrow">INTRADAY &amp; DAILY VOLUME-PRICE</div>
+          <h2><span id="vp-stock-title">中科曙光</span> · 分时与日线量价关系</h2>
+        </div>
+        <div class="vp-controls">
+          <div class="vp-symbol-box">
+            <label for="vp-symbol-input">股票</label>
+            <input id="vp-symbol-input" type="text" placeholder="代码如 603019 / 300502" title="默认跟随上方股票，也可输入任意A股代码">
+            <button type="button" class="secondary vp-mini-btn" id="vp-symbol-apply">查询</button>
+            <button type="button" class="secondary vp-mini-btn" id="vp-symbol-follow" title="重新跟随主图所选股票">跟随主图</button>
+          </div>
+          <div class="segmented" id="vp-scale-toggle" aria-label="K线周期">
+            <button type="button" data-scale="5" aria-pressed="false">5分钟</button>
+            <button type="button" data-scale="15" aria-pressed="false">15分钟</button>
+            <button type="button" data-scale="30" aria-pressed="false">30分钟</button>
+            <button type="button" data-scale="60" class="selected" aria-pressed="true">60分钟</button>
+            <button type="button" data-scale="120" aria-pressed="false">120分钟</button>
+            <button type="button" data-scale="240" aria-pressed="false">日线</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="vp-filter-bar">
+        <div class="vp-dates">
+          <label for="vp-start">时间段</label>
+          <input type="date" id="vp-start" aria-label="开始日期">
+          <span class="muted">至</span>
+          <input type="date" id="vp-end" aria-label="结束日期">
+          <button type="button" id="vp-apply" class="vp-query-btn">筛选</button>
+        </div>
+        <div class="vp-presets" id="vp-presets" aria-label="快捷时间段">
+          <button type="button" class="secondary vp-mini-btn" data-preset="5d">近5交易日</button>
+          <button type="button" class="secondary vp-mini-btn" data-preset="10d">近10交易日</button>
+          <button type="button" class="secondary vp-mini-btn" data-preset="1m">近1个月</button>
+          <button type="button" class="secondary vp-mini-btn" data-preset="prev-month">上月至今</button>
+          <button type="button" class="secondary vp-mini-btn" data-preset="all">全部可用</button>
+        </div>
+        <div class="vp-actions">
+          <span class="pill" id="vp-range-pill">加载中…</span>
+          <button type="button" class="secondary vp-mini-btn" id="vp-refresh">↻ 刷新分钟线</button>
+        </div>
+      </div>
+
+      <div id="vp-warning" class="warning" hidden></div>
+      <div id="vp-error" class="error" role="alert" hidden></div>
+
+      <div class="vp-detail-head vp-detail-top">
+        <div>
+          <h3>各周期成交量与价格涨幅明细</h3>
+          <span class="muted" id="vp-detail-count">共 0 条</span>
+        </div>
+        <div class="vp-detail-filters">
+          <select id="vp-relation-filter" aria-label="量价关系筛选">
+            <option value="all">全部量价关系</option>
+            <option value="放量">仅看放量周期（5日同槽≥1.0x）</option>
+            <option value="缩量">仅看缩量周期（5日同槽&lt;1.0x）</option>
+            <option value="上涨">仅看上涨周期</option>
+            <option value="下跌">仅看下跌周期</option>
+            <option value="放量上涨">放量上涨 / 显著放量上涨</option>
+            <option value="放量滞涨">放量滞涨</option>
+            <option value="放量下跌">放量下跌 / 放量急跌</option>
+          </select>
+          <select id="vp-order" aria-label="排序方式">
+            <option value="desc" selected>最新时段在前</option>
+            <option value="asc">时间正序</option>
+            <option value="vol_desc">成交量从大到小</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-scroll vp-detail-scroll">
+        <table>
+          <thead id="vp-detail-thead">
+            <tr>
+              <th>时间段</th>
+              <th>收盘</th>
+              <th>较前收涨幅</th>
+              <th id="vp-th-metric">成交量(万手)</th>
+              <th id="vp-th-basis-prev" title="本周期成交量 ÷ 前一交易日同一时段成交量">较前日</th>
+              <th class="vp-prev-col" data-prev="1" title="前1个交易日同一时段成交量">前1日</th>
+              <th class="vp-prev-col" data-prev="2" title="前2个交易日同一时段成交量">前2日</th>
+              <th class="vp-prev-col" data-prev="3" title="前3个交易日同一时段成交量">前3日</th>
+              <th class="vp-prev-col" data-prev="4" title="前4个交易日同一时段成交量">前4日</th>
+              <th class="vp-prev-col" data-prev="5" title="前5个交易日同一时段成交量">前5日</th>
+              <th id="vp-th-slot-ratio">5日同槽量比</th>
+              <th>量价关系</th>
+            </tr>
+          </thead>
+          <tbody id="vp-tbody">
+            <tr><td colspan="12" class="muted">等待加载分钟级数据…</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="vp-ratio-block">
+        <div class="vp-box-head">
+          <h3 id="vp-ratio-title">量比偏离轴 · 红上绿下</h3>
+          <span class="vp-ratio-tools">
+            <div class="segmented vp-ratio-seg" id="vp-ratio-overlay" role="group" aria-label="叠加曲线口径">
+              <button type="button" data-overlay="vol" class="selected" aria-pressed="true">波动率</button>
+              <button type="button" data-overlay="close" aria-pressed="false">收盘价</button>
+              <button type="button" data-overlay="pct" aria-pressed="false">累计涨跌</button>
+            </div>
+            <span class="muted" id="vp-ratio-caption">—</span>
+          </span>
+        </div>
+        <div id="vp-ratio-wrap">
+          <svg id="vp-ratio-chart" viewBox="0 0 1120 200" role="img" aria-label="围绕 1.00x 基准轴的量比偏离柱状图，放量向上、缩量向下"></svg>
+          <div id="vp-ratio-tip" hidden></div>
+          <div id="vp-ratio-empty" hidden>等待加载分钟级数据…</div>
+        </div>
+        <div class="vp-ratio-legend">
+          <span><i class="vr-up"></i>放量：红柱在轴上方，长度 = 超出基准的百分比</span>
+          <span><i class="vr-dn"></i>缩量：绿柱在轴下方，长度 = 低于基准的百分比</span>
+          <span><i class="vr-flat"></i>贴近基准（±2% 内）</span>
+          <span><i class="vr-price"></i>叠加曲线（右轴）：默认=每周期振幅，看放量时波动是否同步放大</span>
+          <span class="muted" id="vp-ratio-scale-note">刻度：—</span>
+        </div>
+        <div class="vp-ratio-sep-legend">
+          <span class="muted">时间分隔线（由深到浅）：</span>
+          <span><i class="vr-sep0"></i>日界</span>
+          <span><i class="vr-sep1"></i>120分钟段界（午休缺口）</span>
+          <span><i class="vr-sep2"></i>小时界</span>
+          <span><i class="vr-sep3"></i>半小时界</span>
+        </div>
+      </div>
+
+      <div class="vp-legend vp-legend-spaced">
+        <span><i class="k-up"></i>阳线（收≥开）/ 上涨量柱</span>
+        <span><i class="k-down"></i>阴线（收&lt;开）/ 下跌量柱</span>
+        <span><i class="k-avg"></i>区间平均成交量线</span>
+        <span class="muted" id="vp-avail-range">可用历史：—</span>
+      </div>
+
+      <div id="vp-chart-wrap">
+        <svg id="vp-chart" viewBox="0 0 1120 460" role="img" aria-label="分钟级K线与成交量柱图"></svg>
+        <div id="vp-tooltip" hidden></div>
+        <div id="vp-chart-empty">正在读取分钟级K线与成交量数据…</div>
+      </div>
+      <div class="chart-footer">
+        <span id="vp-chart-period">—</span>
+        <span>悬停K线或量柱查看具体价格涨幅与成交量 · 红涨绿跌 · 成交量单位：万手</span>
+      </div>
+
+      <div class="vp-summary-grid" id="vp-summary-grid">
+        <article class="vp-stat-card">
+          <div class="vp-stat-label">区间走势</div>
+          <div class="vp-stat-val" id="vp-stat-ret">—</div>
+          <div class="vp-stat-sub" id="vp-stat-bars">—</div>
+        </article>
+        <article class="vp-stat-card">
+          <div class="vp-stat-label">区间总成交量 / 额</div>
+          <div class="vp-stat-val" id="vp-stat-vol">—</div>
+          <div class="vp-stat-sub" id="vp-stat-vol-sub">—</div>
+        </article>
+        <article class="vp-stat-card">
+          <div class="vp-stat-label">最大量周期</div>
+          <div class="vp-stat-val" id="vp-stat-max">—</div>
+          <div class="vp-stat-sub" id="vp-stat-max-sub">—</div>
+        </article>
+        <article class="vp-stat-card">
+          <div class="vp-stat-label">量价相关性</div>
+          <div class="vp-stat-val" id="vp-stat-corr">—</div>
+          <div class="vp-stat-sub" id="vp-stat-corr-sub">—</div>
+        </article>
+      </div>
+
+      <div class="vp-subgrid">
+        <div class="vp-box">
+          <div class="vp-box-head">
+            <h3>四象限量价分布</h3>
+            <span class="muted">按区间均量与较前周期涨跌划分</span>
+          </div>
+          <div class="vp-quad-grid" id="vp-quadrants"></div>
+        </div>
+        <div class="vp-box">
+          <div class="vp-box-head">
+            <h3 id="vp-slot-title">分时段成交量均值对比</h3>
+            <span class="muted" id="vp-slot-subtitle">识别盘中放量集中时段</span>
+          </div>
+          <div class="table-scroll vp-slot-scroll">
+            <table>
+              <thead>
+                <tr><th>时段</th><th>周期数</th><th>均量(万手)</th><th>占总量</th><th>均涨幅</th><th>上涨率</th></tr>
+              </thead>
+              <tbody id="vp-slots"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <p class="note">数据来自新浪财经公开接口（日线成交额由当日两段 120 分钟线汇总补齐）；1手=100股。全A指数（国证A指）只按成交额对比量能，其余标的按成交量对比；“5日同槽量比/额比” = 本周期成交量（或成交额）÷ 前5个交易日同一时刻均值（日线为前5个交易日均值）；“量价关系”优先按该比值判定。<b>本面板默认只显示近5个交易日</b>（与5日同槽口径同窗，柱宽更易读），需要更长历史点上方「近10交易日 / 近1个月」等预设。悬停表格行可在下方K线图同步定位。表格下方的<b>量比偏离轴</b>用同一比值绘制：中线是 1.00x 基准，红柱向上=放量、绿柱向下=缩量，柱长即偏离基准的百分比；灰化柱表示未通过上方筛选。可切换右轴叠加曲线口径：<b>波动率</b>（每周期振幅=(高−低)÷前收，0 起算）/ <b>收盘价</b> / <b>区间累计涨跌</b>，默认看波动率与量能是否同步放大。</p>
+    </section>
+
+    <section class="quotes-grid" aria-label="价格概览">
+      <article class="quote-card actual">
+        <div class="card-label"><span class="line-key ink"></span>真实价格 <small id="target-symbol">603019.SH</small></div>
+        <div class="price" id="actual-price">—</div><div class="price-detail" id="actual-detail">等待加载</div>
+        <p id="actual-asof">行情时间单独标注，不把刷新时间当作成交时间。</p>
+      </article>
+      <article class="quote-card same-day">
+        <div class="card-label"><span class="line-key blue"></span>同期模型估计 <small>不是提前预测</small></div>
+        <div class="price" id="nowcast-price">—</div><div class="price-detail" id="nowcast-detail">刷新各因子后计算</div>
+        <p id="nowcast-asof">使用当前因子涨跌 + 真实昨收，估计同一时点的价格。</p>
+      </article>
+      <article class="quote-card next-day">
+        <div class="card-label"><span class="line-key amber"></span><span id="forecast-title">下一交易日收盘预测</span></div>
+        <div class="price" id="forecast-price">—</div><div class="price-detail" id="forecast-detail">仅使用最近完整交易日的信息</div>
+        <p id="forecast-asof">请结合所选股票的验证结果评估，不是目标价或买卖建议。</p>
+      </article>
+    </section>
+
+    <section class="panel chart-panel">
+      <div class="panel-heading">
+        <div><div class="eyebrow">PRICE COMPARISON</div><h2>真实与模型，逐日对照</h2></div>
+        <div class="chart-controls">
+          <div class="segmented" id="view-toggle" aria-label="图表口径">
+            <button type="button" data-view="curve" aria-pressed="false">累计走势</button>
+            <button type="button" data-view="price" class="selected" aria-pressed="true">价格对比</button>
+          </div>
+          <select id="range" aria-label="显示天数"><option value="20">近20个样本日</option>
+            <option value="60" selected>近60个样本日</option><option value="0">全部样本</option></select>
+        </div>
+      </div>
+      <div class="legend"><span><i class="ink"></i>真实价格</span><span><i class="blue"></i><b id="legend-nowcast">同期估计</b></span>
+        <span><i class="amber"></i><b id="legend-forecast">提前一日预测</b></span><span class="muted">虚线延伸段 = 尚无真实价格的预测</span></div>
+      <div id="chart-wrap">
+        <svg id="chart" viewBox="0 0 1120 440" role="img" aria-label="所选股票真实与模型走势对比"></svg>
+        <div id="tooltip" hidden></div>
+        <div id="chart-empty">正在读取已保存的验证曲线…</div>
+      </div>
+      <div class="chart-footer"><span id="chart-period">—</span><span>移动到曲线上查看每日价格 · 单位：元</span></div>
+      <p class="chart-latest" id="chart-latest">等待最新行情。</p>
+      <p class="chart-note" id="view-note">价格视图每天以真实昨收为锚；贴合不代表预测准确。切换“累计走势”可查看误差如何累积。</p>
+    </section>
+
+    <div class="bottom-grid">
+      <section class="panel factors-panel">
+        <div class="panel-heading"><div><div class="eyebrow">FACTOR SNAPSHOT</div><h2>各因子最新行情</h2></div>
+          <span class="pill" id="factor-count">等待刷新</span></div>
+        <div class="table-scroll"><table><thead><tr><th>公司 / 指数 / ETF</th><th>价格</th><th>涨跌幅</th>
+          <th>行情时间</th><th>状态</th></tr></thead><tbody id="factors">
+          <tr><td colspan="5" class="muted">点击“刷新最新行情”，读取所选股票及其因子的报价。</td></tr>
+        </tbody></table></div>
+        <p class="note">缺失、跨日期、交易时段超过5分钟未更新的输入不参与实时估计，不以0替代。</p>
+      </section>
+      <aside class="panel model-panel">
+        <div class="eyebrow">READ BEFORE USING</div><h2>模型能做什么？</h2>
+        <div class="model-block"><span class="model-tag blue-text">同期估计</span><p id="nowcast-model">—</p>
+          <div id="nowcast-metrics" class="metrics">—</div></div>
+        <div class="model-block"><span class="model-tag amber-text">下一日预测</span><p id="forecast-model">—</p>
+          <div id="forecast-metrics" class="metrics">—</div></div>
+        <p class="note" id="model-dates">—</p>
+        <div class="caution" id="forecast-risk">这是日线模型，不是经过验证的盘中预测策略。请以所选股票的独立误差和零收益基线为准。</div>
+        <a id="report-link" href="/optimization">查看完整误差与验证方法 ↗</a>
+      </aside>
+    </div>
+    <footer><span id="data-basis">公开行情来自腾讯 · 历史前复权 / 最新报价未复权</span>
+      <span>仅作研究参考，不涉及交易操作</span></footer>
+  </main>
+</body>
+</html>

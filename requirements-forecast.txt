@@ -1,0 +1,15 @@
+# Optional research runtime; install in an isolated environment, not the live API.
+numpy>=1.26,<3
+pandas>=2.2,<3
+requests>=2.32
+lightgbm>=4.5,<5
+scikit-learn>=1.5,<2
+torch==2.6.0
+chronos-forecasting>=2.0,<3
+transformers>=4.49,<5
+accelerate>=1,<2
+huggingface-hub>=0.33,<1
+safetensors>=0.5,<1
+einops>=0.8,<1
+tqdm>=4.66,<5
+baostock>=0.8,<1
