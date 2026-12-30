@@ -45,6 +45,7 @@ from api.job_store import get_job_store as _new_job_store
 from api.services import auth_service, portfolio_import_service, report_service, token_service, watchlist_service, scheduled_service, tracking_board_service, feedback_service, sponsor_service
 from api.xu_routes import router as xu_router
 from api.macro_routes import router as macro_router
+from api.limit_up_routes import router as limit_up_router
 from api.forecast_routes import router as forecast_router
 
 def _get_real_ip(request: Request) -> Optional[str]:
@@ -205,6 +206,133 @@ async def _run_manual_trigger(
             scheduled_service.record_manual_test_result(db, task_id, "failed")
 
 
+_xu_cache_lock: Optional[asyncio.Lock] = None
+
+
+def _get_xu_cache_lock() -> asyncio.Lock:
+    global _xu_cache_lock
+    if _xu_cache_lock is None:
+        _xu_cache_lock = asyncio.Lock()
+    return _xu_cache_lock
+
+
+async def _xu_volume_pool_loop():
+    """徐老师自选股池定时任务：每天 06:00（Asia/Shanghai）自动更新。
+
+    由本地 8000 端口模型维护说明（tradingagents.xu.volume_pool）。
+    若服务在 06:00 之后启动且当天未运行，会补跑一次。
+    """
+    from zoneinfo import ZoneInfo
+    from tradingagents.xu import volume_pool
+
+    _log("[XuPool] Scheduler loop started (daily 06:00 Asia/Shanghai).")
+    while True:
+        try:
+            now = datetime.now(tz=ZoneInfo("Asia/Shanghai"))
+            today = now.strftime("%Y-%m-%d")
+            if now.hour * 60 + now.minute >= 6 * 60:
+                pool = volume_pool.load_pool()
+                if pool.get("last_run_date") != today:
+                    _log(f"[XuPool] Daily job start for {today} ...")
+                    try:
+                        async with _get_xu_cache_lock():
+                            await asyncio.to_thread(volume_pool.run_daily_job)
+                        _log(f"[XuPool] Daily job done for {today}.")
+                    except Exception as exc:  # noqa: BLE001
+                        logger.error(f"[XuPool] Daily job failed: {exc}")
+                        try:
+                            pool = volume_pool.load_pool()
+                            pool["last_run_date"] = today
+                            pool["last_attempt_status"] = f"failed: {str(exc)[:200]}"
+                            fp = volume_pool._cache_dir() / volume_pool.POOL_NAME
+                            fp.write_text(json.dumps(pool, ensure_ascii=False), encoding="utf-8")
+                        except Exception:  # noqa: BLE001
+                            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[XuPool] Loop error: {exc}")
+        await asyncio.sleep(60)
+
+
+async def _xu_page_refresh_loop():
+    """页面数据定时刷新：每 2 小时（整点 0/2/4...点）刷新并覆盖缓存。
+
+    刷新内容：东财二级行业快照（行情/市值/成交量/行业）、本地日K最后一根、
+    板块概览（em_sectors_overview.json）、板块轮动曲线（sector_rotation_curves.json）、
+    大盘快照（三指数）。用户打开界面直接读取缓存，无需手动点击刷新。
+    """
+    from zoneinfo import ZoneInfo
+    from tradingagents.xu import service as xu_service
+
+    _log("[XuRefresh] 2-hour page cache refresh loop started.")
+    tz = ZoneInfo("Asia/Shanghai")
+    next_run = None
+    while True:
+        try:
+            now = datetime.now(tz=tz)
+            if next_run is None:
+                fp = xu_service._cache_dir() / xu_service.OVERVIEW_CACHE
+                if not xu_service._disk_fresh(fp):
+                    _log("[XuRefresh] Cache stale on startup, refreshing ...")
+                    try:
+                        async with _get_xu_cache_lock():
+                            res = await asyncio.to_thread(xu_service.refresh_page_caches)
+                        _log(f"[XuRefresh] Startup refresh done: {res.get('status')} ({res.get('elapsed')}s)")
+                    except Exception as exc:  # noqa: BLE001
+                        logger.error(f"[XuRefresh] Startup refresh failed: {exc}")
+                base = now.replace(minute=0, second=0, microsecond=0)
+                delta = (2 - (now.hour % 2)) % 2
+                cand = base + timedelta(hours=delta)
+                if cand <= now:
+                    cand += timedelta(hours=2)
+                next_run = cand
+                _log(f"[XuRefresh] Next scheduled refresh: {next_run.strftime('%Y-%m-%d %H:%M:%S')}")
+            if now >= next_run:
+                _log(f"[XuRefresh] Scheduled refresh start at {now.strftime('%Y-%m-%d %H:%M:%S')}")
+                try:
+                    async with _get_xu_cache_lock():
+                        res = await asyncio.to_thread(xu_service.refresh_page_caches)
+                    _log(f"[XuRefresh] Refresh done: {res.get('status')} elapsed={res.get('elapsed')}s")
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(f"[XuRefresh] Refresh failed: {exc}")
+                next_run = next_run + timedelta(hours=2)
+                while next_run <= datetime.now(tz=tz):
+                    next_run += timedelta(hours=2)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[XuRefresh] Loop error: {exc}")
+        await asyncio.sleep(30)
+
+
+async def _limit_up_daily_loop():
+    """每日涨停统计：每个交易日 16:30（Asia/Shanghai）自动抓取并落盘。"""
+    from zoneinfo import ZoneInfo
+    from tradingagents import limit_up, limit_up_indicators
+    from tradingagents.dataflows.trade_calendar import is_cn_trading_day
+
+    _log("[LimitUp] Daily stats scheduler started (16:30 on trading days).")
+    tz = ZoneInfo("Asia/Shanghai")
+    while True:
+        try:
+            now = datetime.now(tz=tz)
+            today = now.strftime("%Y-%m-%d")
+            if now.hour * 60 + now.minute >= 16 * 60 + 30 and is_cn_trading_day(today):
+                fp = limit_up.cache_dir() / "daily" / f"{today}.json"
+                cutoff = now.replace(hour=16, minute=30, second=0, microsecond=0).timestamp()
+                need = (not fp.exists()) or fp.stat().st_mtime < cutoff
+                if need:
+                    _log(f"[LimitUp] Daily stats start for {today} ...")
+                    try:
+                        async with _get_xu_cache_lock():
+                            snap = await asyncio.to_thread(limit_up.refresh_day, today)
+                        _log(f"[LimitUp] Done {today}: zt={len(snap.get('zt_pool') or [])} "
+                             f"zb={len(snap.get('zb_pool') or [])} dt={len(snap.get('dt_pool') or [])}")
+                        await asyncio.to_thread(limit_up_indicators.warm_cache, today)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.error(f"[LimitUp] Daily stats failed: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[LimitUp] Loop error: {exc}")
+        await asyncio.sleep(60)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize resources on startup and cleanup on shutdown."""
@@ -270,8 +398,23 @@ async def lifespan(app: FastAPI):
     # Pre-load stock + ETF name map
     await asyncio.to_thread(_load_cn_stock_map)
     _log("Stock map pre-loaded on startup.")
+    xu_pool_task = asyncio.create_task(_xu_volume_pool_loop())
+    _log("Xu volume pool scheduler started.")
+    xu_refresh_task = asyncio.create_task(_xu_page_refresh_loop())
+    _log("Xu page cache refresh scheduler started (every 2 hours).")
+    limit_up_task = asyncio.create_task(_limit_up_daily_loop())
+    _log("Limit-up daily stats scheduler started (16:30).")
+    from tradingagents import limit_up_indicators
+    limit_up_warmup_task = asyncio.create_task(asyncio.to_thread(limit_up_indicators.warm_cache))
     yield
     _log("Shutting down: Cleaning up resources...")
+    try:
+        xu_pool_task.cancel()
+        xu_refresh_task.cancel()
+        limit_up_task.cancel()
+        limit_up_warmup_task.cancel()
+    except Exception:  # noqa: BLE001
+        pass
     _executor.shutdown(wait=True)
     if new_default_executor is not None:
         new_default_executor.shutdown(wait=False)
@@ -317,6 +460,7 @@ app.include_router(xu_router)
 
 # 宏观数据看板：/v1/macro/*
 app.include_router(macro_router)
+app.include_router(limit_up_router)
 
 _executor = ThreadPoolExecutor(max_workers=int(os.getenv("TA_MAX_WORKERS", "2")))
 # lifespan 中创建的 asyncio 默认 executor，healthz 探针用它报告饱和度

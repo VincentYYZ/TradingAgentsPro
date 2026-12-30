@@ -61,3 +61,45 @@ curl -s http://127.0.0.1:8002/healthz
 - 已知口径问题：QVIX 各源新鲜度不一（service 内择优，卡片标注数据日）；`repo_rate_hist` 常报 `frValueMap` 错，
   已降级 `repo_rate_query`（无 FDR/DR007 定盘列）；基差用「新浪主力连续 vs 指数收盘」，换月有跳变。
 - 快速验证：`curl -s http://127.0.0.1:8002/v1/macro/futures | head -c 300`。
+
+## 东财二级行业精选（大盘看板）
+
+- 快照：`data_cache_xu/em_industry_universe.json`（沪深主板可交易股票，剔除科创/创业板/北交所/ST/停牌），
+  由 `scripts/build_em_industry_universe.py` 重建（腾讯行情 + 东财 F10 `RPT_F10_BASIC_ORGINFO`）。
+- 接口：`GET /v1/xu/em-industries`、`GET /v1/xu/em-industry/{行业}/stocks`（市值前20 ∪ 成交量前20）、
+  `GET /v1/xu/em-sectors-overview`（东财二级行业板块概览，等权合成指数 + 徐氏引擎）。
+- 前端「大盘看板」的板块概览已改为东财二级行业，点击行业名显示该行业精选股票。
+
+## 自选股池（每日 06:00 成交量前20）
+
+- 模块：`tradingagents/xu/volume_pool.py`；快照 `data_cache_xu/volume_top20_pool.json`
+  （每个东财二级行业取前一交易日成交量前 20，沪深主板口径，剔除科创/创业板/北交所/ST/停牌）。
+- 定时：后端 `api/main.py` 内置 `_xu_volume_pool_loop`，每天 06:00（Asia/Shanghai）自动执行，
+  06:00 后启动会补跑；完成后调用本地 8000 端口模型（`TA_BASE_URL`/`TA_LLM_QUICK`，默认 Local_model）
+  生成维护说明写入 `llm.summary`。
+- 接口：`GET /v1/xu/volume-pool`、`GET /v1/xu/volume-pool/{行业}`、`POST /v1/xu/volume-pool/refresh`。
+- 前端「大盘看板」点击行业后展示：自选股池（昨日成交量前20）→ 该行业持仓股票 → 行业精选股票。
+- 手动运行：`.venv/bin/python scripts/xu_volume_pool_job.py [--no-llm]`。
+
+## 页面数据每 2 小时定时刷新（缓存预热）
+
+- 后端 `api/main.py` 内置 `_xu_page_refresh_loop`：每天偶数整点（00/02/…/22 点）执行
+  `tradingagents.xu.service.refresh_page_caches()`；启动时若缓存过期会立即补跑。
+- 刷新内容：东财二级快照 `em_industry_universe.json`（腾讯行情 + 东财 F10）→ 用快照更新
+  `kline/*.csv` 当日 bar（`em_industry.sync_klines_from_snapshot`）→ 重算并覆盖
+  `em_sectors_overview.json`（板块概览）与 `sector_rotation_curves.json`（板块轮动曲线）→ 刷新三指数 K 线/大盘快照。
+- 页面接口（`em-sectors-overview` / `sector-rotation` / `em-industries` / `em-industry/{行业}/stocks`）
+  直接读取磁盘缓存，TTL 2h10m，用户打开页面秒开，无需手动刷新；手动按钮仍可用 `force=true`。
+- 状态/手动触发：`GET /v1/xu/refresh-status`、`POST /v1/xu/refresh-caches`；
+  状态文件 `data_cache_xu/page_refresh_status.json`（约 60 秒/次）。
+- 与 06:00 自选股池任务共用 `_xu_cache_lock`，避免并发重建快照。
+
+## 每日涨停统计（/limit-up 页面）
+
+- 模块：`tradingagents/limit_up.py`（东财 push2ex 四池：涨停/炸板/跌停/昨涨停）+ `api/limit_up_routes.py`；
+  存储 `data_cache_limit_up/daily/YYYY-MM-DD.json` + `history.json`（含情绪指标：涨停/炸板/跌停家数、
+  炸板率、最高连板、连板梯队、晋级率、昨涨停今日均涨、行业分布）。
+- 定时：后端 `_limit_up_daily_loop` 每个交易日 16:30（Asia/Shanghai）自动统计；16:30 后启动会补跑。
+- 接口：`GET /v1/limit-up/overview?date=`、`/history`、`/status`、`POST /v1/limit-up/refresh?date=`。
+- 前端：`frontend/src/pages/LimitUp.tsx`（路由 `/limit-up`，侧边栏「涨停统计」），
+  含趋势图、连板梯队、行业分布、四池表格与「仅沪深主板」筛选。

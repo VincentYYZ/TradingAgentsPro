@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """xu 业务层测试：持仓 token 解析 / 组合分析 / 回测截止日（mock 数据，离线可跑）。"""
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -7,7 +8,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tradingagents.xu import datasource, service
+from tradingagents.xu.scan import simulate_rules
 from tradingagents.xu.service import parse_tokens, portfolio_analysis, resolve_token
+from tradingagents.xu.xu_rules import analyze
 
 
 def test_parse_tokens_splits_and_dedupes():
@@ -116,11 +120,14 @@ def test_portfolio_asof_forward():
     i = 219
     cutoff = dates[i].strftime("%Y-%m-%d")
     with patch("tradingagents.xu.service.fetch_stock_list", return_value=fake_list), \
-         patch("tradingagents.xu.service.cached_kline", return_value=df), \
-         patch("tradingagents.xu.service.fetch_quotes", return_value={}):
+         patch("tradingagents.xu.service.cached_kline", return_value=df) as kline, \
+         patch("tradingagents.xu.service.fetch_quotes", return_value={"sz002594": {"pct": 9.9}}):
         out = portfolio_analysis(["比亚迪"], asof=cutoff, fwd_days=5)
 
     it = out["items"][0]
+    assert kline.call_args.kwargs["qfq"]
+    assert it["pct"] == round((closes[i] / closes[i - 1] - 1) * 100, 2)
+    assert "realtime" not in it
     assert it["asof"] == cutoff
     assert it["fwd_text"] and "｜" in it["fwd_text"]
     assert it["fwd_detail"] and "收益" in it["fwd_detail"]
@@ -138,6 +145,7 @@ def test_asof_helpers():
     assert 0 < len(cut) < len(df)
     assert cut_asof(df, None) is df
     assert cut_asof(df, "不是日期") is df
+    assert cut_asof(df, "2024-12-31").empty
     assert estimate_kline_count(None, 320) == 320
     assert estimate_kline_count("2026-01-01", 320) >= 320
 
@@ -206,6 +214,61 @@ def test_simulate_rules_dunhua9_reduce():
     assert actions.count("减仓") == 1
     assert sim["ops"][0]["pos_after"] == 0.5
     assert sim["trend_ops"] == []
+
+
+@pytest.mark.parametrize("side,base,target", [("top", 1.0, 0.5), ("bottom", 0.6, 0.8)])
+@pytest.mark.parametrize("count", [8, 9, 10])
+def test_dunhua_needs_exact_nine_and_unwinds_on_loss(side, base, target, count):
+    df = _make_kline().iloc[:4]
+
+    def signal(sub, *_):
+        result = {"bottom": {"status": "none"}, "top": {"status": "none"},
+                  "channel": {"position_pct": base, "short": {"state": "红" if base == 1 else "绿"}}}
+        result[side]["status"] = "dunhua" if len(sub) < 3 else "invalid"
+        result[f"td_{side}"] = count if len(sub) == 1 else 0
+        return result
+
+    with patch("tradingagents.xu.scan.analyze", side_effect=signal):
+        sim = simulate_rules(df, 0)
+    if count == 9:
+        assert [op["pos_after"] for op in sim["ops"]] == [target, base]
+        assert sim["ops"][1]["signal_date"] == "2025-01-03"
+    else:
+        assert sim["ops"] == []
+
+
+def test_corrected_structure_excluded_from_market_and_sector_scans(monkeypatch):
+    sample = analyze(_make_kline(), "样本", "002594")
+    sample["bottom"].update(status="70", corrected=True)
+    monkeypatch.setattr(service, "build_universe", lambda *a, **kw: pd.DataFrame({"code": ["002594"]}))
+    monkeypatch.setattr(service, "scan_universe", lambda *a, **kw: [sample])
+    monkeypatch.setattr(service, "_memo", lambda key, build, **kw: build())
+    market = service.market_scan(["汽车"])
+    for scan in (market, service.sector_scan("汽车")):
+        assert scan["first_tier"] == []
+        assert scan["stats"] == {"corrected": 1}
+    assert market["summary"][0]["s70"] == 0
+
+
+def test_qfq_separate_cache_and_no_raw_substitution(tmp_path, monkeypatch):
+    raw = [["2025-01-02", 100, 100, 101, 99, 100]]
+    adjusted = [["2025-01-02", 50, 50, 51, 49, 100]]
+    node = {"day": raw, "qfqday": adjusted}
+
+    def response(url, **kwargs):
+        assert "fqkline/get?param=sz002594,day,,,320,qfq" in url
+        return json.dumps({"data": {"sz002594": node}})
+
+    monkeypatch.setattr(datasource, "_get", response)
+    _make_kline().to_csv(tmp_path / "sz002594_day.csv", index=False)
+    df = datasource.cached_kline("sz002594", "day", 320, tmp_path, qfq=True)
+    assert df["close"].iat[0] == 50
+    assert datasource.cached_kline("sz002594", "day", 320, tmp_path)["close"].iat[0] == 100
+    node["qfqday"] = []
+    with pytest.raises(RuntimeError, match="前复权"):
+        datasource.fetch_kline("sz002594", qfq=True)
+    del node["qfqday"]
+    assert datasource.fetch_kline("sz002594", qfq=True)["close"].iat[0] == 100
 
 
 def test_simulate_rules():

@@ -1,4 +1,5 @@
-import type { AnalysisRequest, AnalysisResponse, Announcement, AuthUser, AuthVerifyResponse, JobStatus, AnalysisReport, KlineResponse, LatestAnnouncementResponse, PortfolioImportState, PortfolioOverviewResponse, PortfolioPositionInput, Report, ReportDetail, ReportListResponse, RuntimeConfig, RuntimeConfigUpdate, RuntimeConfigUpdateResponse, RuntimeWarmupRequest, RuntimeWarmupResponse, WatchlistItem, WatchlistBatchResponse, ScheduledAnalysis, ScheduledBatchTriggerResponse, StockSearchResult, TrackingBoardResponse, UserToken, UserTokenCreateRequest, WecomWarmupRequest, WecomWarmupResponse, FeedbackItem, FeedbackListResponse, FeedbackUnreadResponse, XuMarketResponse, XuSectorCatalog, XuSectorScanResponse, XuSectorCurveResponse, XuStockResponse, XuScanResponse, XuSectorsOverviewResponse, XuCurvesResponse, XuPortfolioResponse, XuDigestResponse, XuDigestStatsResponse, MacroOverseasResponse, MacroCnMarketResponse, MacroFuturesResponse, MacroFundsResponse, MacroOptionsResponse, MacroRatesResponse, MacroMonthlyResponse, MacroFlowsResponse, MacroHoldersResponse, MacroValuationResponse } from '@/types'
+import type { PlanRequest, XuPlan } from '@/types/xuPlan'
+import type { AnalysisRequest, AnalysisResponse, Announcement, AuthUser, AuthVerifyResponse, JobStatus, AnalysisReport, KlineResponse, LatestAnnouncementResponse, PortfolioImportState, PortfolioOverviewResponse, PortfolioPositionInput, Report, ReportDetail, ReportListResponse, RuntimeConfig, RuntimeConfigUpdate, RuntimeConfigUpdateResponse, RuntimeWarmupRequest, RuntimeWarmupResponse, WatchlistItem, WatchlistBatchResponse, ScheduledAnalysis, ScheduledBatchTriggerResponse, StockSearchResult, TrackingBoardResponse, UserToken, UserTokenCreateRequest, WecomWarmupRequest, WecomWarmupResponse, FeedbackItem, FeedbackListResponse, FeedbackUnreadResponse, XuMarketResponse, XuSectorCatalog, XuSectorScanResponse, XuSectorCurveResponse, XuStockResponse, XuScanResponse, XuSectorsOverviewResponse, XuSectorsLiveResponse, XuEmIndustryStocksResponse, XuVolumePoolIndustryResponse, XuSectorRotationResponse, XuCurvesResponse, XuPortfolioResponse, XuDigestResponse, XuDigestStatsResponse, LimitUpOverviewResponse, LimitUpIndicatorsResponse, LimitUpRangeResponse, LimitUpKlineResponse, MacroOverseasResponse, MacroCnMarketResponse, MacroFuturesResponse, MacroFundsResponse, MacroOptionsResponse, MacroRatesResponse, MacroMonthlyResponse, MacroFlowsResponse, MacroHoldersResponse, MacroValuationResponse } from '@/types'
 
 import type { ForecastDashboard, ForecastExperiment, HistoricalReplay } from '@/types/forecast'
 
@@ -379,6 +380,22 @@ class ApiService {
         return this.request<XuStockResponse>(`/v1/xu/stock/${encodeURIComponent(code)}${force ? '?force=true' : ''}`)
     }
 
+    async getXuStockCandles(code: string, period: string): Promise<{ code: string; period: string; adjust: string; candles: Array<{ date: string; open: number; high: number; low: number; close: number; volume: number }> }> {
+        return this.request(`/v1/xu/stock/${encodeURIComponent(code)}/candles?period=${encodeURIComponent(period)}`)
+    }
+
+    async getXuStockFavorites(): Promise<{ items: Array<{ code: string; name: string; industry?: string }> }> {
+        return this.request('/v1/xu/stock-favorites')
+    }
+
+    async addXuStockFavorites(items: Array<{ code: string; name: string }>): Promise<{ items: Array<{ code: string; name: string; industry?: string }> }> {
+        return this.request('/v1/xu/stock-favorites', { method: 'POST', body: JSON.stringify({ items }) })
+    }
+
+    async deleteXuStockFavorite(code: string): Promise<{ items: Array<{ code: string; name: string; industry?: string }> }> {
+        return this.request(`/v1/xu/stock-favorites/${encodeURIComponent(code)}`, { method: 'DELETE' })
+    }
+
     async getXuScan(params: { top_n?: number; industries?: string; force?: boolean } = {}): Promise<XuScanResponse> {
         const q = new URLSearchParams()
         if (params.top_n) q.append('top_n', String(params.top_n))
@@ -394,12 +411,49 @@ class ApiService {
         return this.request<XuSectorsOverviewResponse>(`/v1/xu/sectors-overview?${q}`)
     }
 
+    async getXuEmSectorsOverview(params: { top_n?: number; force?: boolean } = {}): Promise<XuSectorsOverviewResponse> {
+        const q = new URLSearchParams()
+        if (params.top_n) q.append('top_n', String(params.top_n))
+        if (params.force) q.append('force', 'true')
+        return this.request<XuSectorsOverviewResponse>(`/v1/xu/em-sectors-overview?${q}`)
+    }
+
+    async getXuEmSectorsLive(params: { top_n?: number; force?: boolean } = {}): Promise<XuSectorsLiveResponse> {
+        const q = new URLSearchParams()
+        if (params.top_n) q.append('top_n', String(params.top_n))
+        if (params.force) q.append('force', 'true')
+        return this.request<XuSectorsLiveResponse>(`/v1/xu/em-sectors-live?${q}`)
+    }
+
+    async getXuEmIndustryStocks(industry: string, params: { top_n?: number } = {}): Promise<XuEmIndustryStocksResponse> {
+        const q = new URLSearchParams()
+        if (params.top_n) q.append('top_n', String(params.top_n))
+        return this.request<XuEmIndustryStocksResponse>(`/v1/xu/em-industry/${encodeURIComponent(industry)}/stocks?${q}`)
+    }
+
+    async getXuVolumePoolIndustry(industry: string): Promise<XuVolumePoolIndustryResponse> {
+        return this.request<XuVolumePoolIndustryResponse>(`/v1/xu/volume-pool/${encodeURIComponent(industry)}`)
+    }
+
+    async getXuSectorRotation(params: { days?: number; start?: string; end?: string; force?: boolean } = {}): Promise<XuSectorRotationResponse> {
+        const q = new URLSearchParams()
+        if (params.days) q.append('days', String(params.days))
+        if (params.start) q.append('start', params.start)
+        if (params.end) q.append('end', params.end)
+        if (params.force) q.append('force', 'true')
+        return this.request<XuSectorRotationResponse>(`/v1/xu/sector-rotation?${q}`)
+    }
+
     async getXuCurves(params: { top_n?: number; industries?: string; force?: boolean } = {}): Promise<XuCurvesResponse> {
         const q = new URLSearchParams()
         if (params.top_n) q.append('top_n', String(params.top_n))
         if (params.industries) q.append('industries', params.industries)
         if (params.force) q.append('force', 'true')
         return this.request<XuCurvesResponse>(`/v1/xu/curves?${q}`)
+    }
+
+    async getXuPlan(params: PlanRequest): Promise<XuPlan> {
+        return this.request('/v1/xu/plan', { method: 'POST', body: JSON.stringify(params) })
     }
 
     async getXuPortfolio(params: { tokens: string[]; asof?: string; fwd_days?: number; simulate?: boolean; force?: boolean }): Promise<XuPortfolioResponse> {
@@ -495,6 +549,32 @@ class ApiService {
 
     async getMacroValuation(force = false): Promise<MacroValuationResponse> {
         return this.request<MacroValuationResponse>(`/v1/macro/valuation${force ? '?force=true' : ''}`)
+    }
+
+    // ── 每日涨停统计 ──
+    async getLimitUpOverview(date?: string): Promise<LimitUpOverviewResponse> {
+        const q = date ? `?date=${encodeURIComponent(date)}` : ''
+        return this.request<LimitUpOverviewResponse>(`/v1/limit-up/overview${q}`)
+    }
+
+    async getLimitUpIndicators(date: string): Promise<LimitUpIndicatorsResponse> {
+        return this.request<LimitUpIndicatorsResponse>(`/v1/limit-up/indicators?date=${encodeURIComponent(date)}`)
+    }
+
+    async getLimitUpRange(start?: string, end?: string): Promise<LimitUpRangeResponse> {
+        const q = new URLSearchParams()
+        if (start) q.set('start', start)
+        if (end) q.set('end', end)
+        return this.request<LimitUpRangeResponse>(`/v1/limit-up/range?${q}`)
+    }
+
+    async refreshLimitUp(date?: string): Promise<{ date: string; updated: string }> {
+        const q = date ? `?date=${encodeURIComponent(date)}` : ''
+        return this.request<{ date: string; updated: string }>(`/v1/limit-up/refresh${q}`, { method: 'POST' })
+    }
+
+    async getLimitUpKline(code: string, days = 30): Promise<LimitUpKlineResponse> {
+        return this.request<LimitUpKlineResponse>(`/v1/limit-up/kline/${encodeURIComponent(code)}?days=${days}`)
     }
 }
 

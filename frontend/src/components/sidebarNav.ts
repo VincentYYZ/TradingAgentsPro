@@ -3,6 +3,7 @@ import {
     Activity,
     Briefcase,
     FileText,
+    Flame,
     Globe2,
     LayoutDashboard,
     MessageSquare,
@@ -27,6 +28,7 @@ export const navItems: SidebarNavItem[] = [
     { path: '/portfolio', icon: Briefcase, label: '自选 & 定时' },
     { path: '/tracking-board', icon: Wallet, label: '跟踪看板' },
     { path: '/xu', icon: TrendingUp, label: '徐老师选股' },
+    { path: '/limit-up', icon: Flame, label: '涨停统计' },
     { path: '/feedback', icon: MessageSquare, label: '反馈留言' },
     { path: '/settings', icon: Settings, label: '设置' },
 ]

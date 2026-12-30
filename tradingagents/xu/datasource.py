@@ -67,31 +67,87 @@ def fetch_quotes(symbols: list[str]) -> dict:
 
 
 # ---------------------------------------------------------------- K线
-def fetch_kline(symbol: str, period: str = "day", count: int = 320) -> pd.DataFrame:
-    """腾讯K线（不复权；指数/个股通用）。period: day/week/m60/m30/m15。"""
-    url = f"https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={symbol},{period},,,{count}"
-    d = json.loads(_get(url))
-    node = d["data"][symbol]
-    key = period if period in node else list(node.keys())[0]
-    rows = node[key]
+_QFQ_HOSTS = ("https://web.ifzq.gtimg.cn", "https://proxy.finance.qq.com/ifzqgtimg",
+              "https://ifzq.gtimg.cn")
+_qfq_retry_at: dict[str, float] = {}
+
+
+def _qfq_page(symbol: str, count: int, start: str = "", end: str = "") -> list:
+    for host in _QFQ_HOSTS:
+        if time.monotonic() < _qfq_retry_at.get(host, 0):
+            continue
+        url = f"{host}/appstock/app/fqkline/get?param={symbol},day,{start},{end},{count},qfq"
+        try:
+            payload = json.loads(_get(url, retries=1, timeout=6))
+        except (RuntimeError, ValueError):
+            _qfq_retry_at[host] = time.monotonic() + 120
+            continue
+        data = payload.get("data") if isinstance(payload, dict) else None
+        node = data.get(symbol) if isinstance(data, dict) else None
+        if not isinstance(node, dict):
+            continue
+        # 从未除权的股票可能只有 day；不能用 day 替代显式返回空值的 qfqday。
+        rows = node.get("qfqday", node.get("day"))
+        if isinstance(rows, list) and (rows or (start and not node.get("day"))):
+            return rows
+    raise RuntimeError(f"{symbol} 腾讯前复权日线不可用")
+
+
+def fetch_kline(symbol: str, period: str = "day", count: int = 320, *, qfq: bool = False) -> pd.DataFrame:
+    """腾讯K线；个股结构分析显式请求前复权日线，其余调用默认不复权。"""
+    minutes = ("m1", "m5", "m15", "m30", "m60")
+    if qfq:
+        if period != "day" or not 1 <= count <= 1000:
+            raise ValueError("前复权仅支持 1 至 1000 根日线")
+        rows = _qfq_page(symbol, min(640, count))
+        if count > 640 and len(rows) == 640:
+            end = pd.Timestamp(min(r[0] for r in rows)) - pd.Timedelta(days=1)
+            start = end - pd.Timedelta(days=699)
+            older = _qfq_page(symbol, 640, str(start.date()), str(end.date()))
+            rows = [r for r in older if str(start.date()) <= r[0] <= str(end.date())] + rows
+    elif period in minutes:
+        errors = []
+        for host in ("https://ifzq.gtimg.cn", "https://proxy.finance.qq.com/ifzqgtimg", "https://web.ifzq.gtimg.cn"):
+            url = f"{host}/appstock/app/kline/mkline?param={symbol},{period},,{count}"
+            try:
+                node = json.loads(_get(url, retries=1, timeout=5))["data"][symbol]
+                rows = node[period]
+                if not isinstance(rows, list) or not rows:
+                    raise ValueError("返回数据为空")
+                break
+            except (KeyError, ValueError, TypeError, RuntimeError) as exc:
+                errors.append(f"{host}: {exc}")
+        else:
+            raise RuntimeError("分钟K线数据源不可用：" + "; ".join(errors))
+    elif period in ("day", "week", "month"):
+        url = f"https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={symbol},{period},,,{count}"
+        node = json.loads(_get(url))["data"][symbol]
+        rows = node[period]
+    else:
+        raise ValueError(f"不支持的K线周期：{period}")
     df = pd.DataFrame(
         [{"date": r[0], "open": float(r[1]), "close": float(r[2]),
           "high": float(r[3]), "low": float(r[4]), "volume": float(r[5])} for r in rows]
     )
-    df["date"] = pd.to_datetime(df["date"])
-    return df.sort_values("date").reset_index(drop=True)
+    df["date"] = pd.to_datetime(df["date"], format="%Y%m%d%H%M" if period in minutes else None)
+    if qfq:
+        if not (df[["open", "close", "high", "low"]] > 0).all().all():
+            raise ValueError(f"{symbol} 前复权价格无效，无法模拟")
+        df = df.drop_duplicates("date")
+    df = df.sort_values("date")
+    return (df.tail(count) if qfq else df).reset_index(drop=True)
 
 
 def cached_kline(symbol: str, period: str, count: int, cache_dir: Path,
                  cache_hours: float = 6.0, force: bool = False,
-                 min_rows: int | None = None) -> pd.DataFrame:
-    """带缓存的K线获取。缓存文件 {cache_dir}/{symbol}_{period}.csv。
+                 min_rows: int | None = None, *, qfq: bool = False) -> pd.DataFrame:
+    """带缓存的K线获取。前复权缓存与行情快照更新的不复权文件隔离。
 
     min_rows：回测需要更长历史时要求的最小根数（缓存不足则重新拉取）。
     """
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    fp = cache_dir / f"{symbol}_{period}.csv"
+    fp = cache_dir / f"{symbol}_{'qfq' if qfq else ''}{period}.csv"
     need = int(min_rows) if min_rows else min(int(count), 100)
     if not force and fp.exists():
         age_h = (time.time() - fp.stat().st_mtime) / 3600
@@ -102,7 +158,7 @@ def cached_kline(symbol: str, period: str, count: int, cache_dir: Path,
                     return df
             except Exception:  # noqa: BLE001
                 pass
-    df = fetch_kline(symbol, period, count)
+    df = fetch_kline(symbol, period, count, qfq=qfq)
     try:
         df.to_csv(fp, index=False)
     except Exception:  # noqa: BLE001
@@ -112,13 +168,14 @@ def cached_kline(symbol: str, period: str, count: int, cache_dir: Path,
 
 def batch_klines(symbols: list[str], cache_dir: Path, period: str = "day",
                  count: int = 320, cache_hours: float = 6.0, workers: int = 10,
-                 progress_cb=None, min_rows: int | None = None) -> dict[str, pd.DataFrame]:
+                 progress_cb=None, min_rows: int | None = None,
+                 force: bool = False, *, qfq: bool = False) -> dict[str, pd.DataFrame]:
     """并发拉取多只股票K线（带缓存）。progress_cb(done, total)。"""
     out: dict[str, pd.DataFrame] = {}
     done = 0
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {
-            ex.submit(cached_kline, s, period, count, cache_dir, cache_hours, False, min_rows): s
+            ex.submit(cached_kline, s, period, count, cache_dir, cache_hours, force, min_rows, qfq=qfq): s
             for s in symbols
         }
         for fu in as_completed(futs):
@@ -232,10 +289,7 @@ def cut_asof(df: pd.DataFrame | None, asof: str | None) -> pd.DataFrame | None:
         return df
     if pd.isna(ts):
         return df
-    out = df[df["date"] <= ts]
-    if len(out) == 0:
-        return df
-    return out.reset_index(drop=True)
+    return df[df["date"] <= ts].reset_index(drop=True)
 
 
 def estimate_kline_count(asof: str | None, base: int, cap: int = 1000) -> int:

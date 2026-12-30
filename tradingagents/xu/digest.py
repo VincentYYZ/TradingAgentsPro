@@ -29,7 +29,7 @@ from .datasource import (batch_klines, cut_asof, estimate_kline_count, fetch_kli
                          to_tencent_symbol)
 from .sectors import SW_L1_LIST, load_sw_cache
 from .service import _cache_dir, _norm_asof, get_config, saved_portfolio
-from .xu_rules import analyze
+from .xu_rules import active_structure, analyze
 
 STATUS_TEXT = {"100": "100%", "70": "70%", "dunhua": "钝化", "invalid": "失效", "idle": "未触发", "none": "—"}
 TREND_TYPE = {
@@ -52,7 +52,7 @@ def _scan_holdings(codes: list[str], code_name: dict, sw: dict, cfg: dict, cache
 
     # 并行预取K线（带缓存），随后逐股分析
     symbols = [to_tencent_symbol(c) for c in codes]
-    klines = batch_klines(symbols, cache / "kline", "day", count, hours, workers, min_rows=120)
+    klines = batch_klines(symbols, cache / "kline", "day", count, hours, workers, min_rows=count, qfq=True)
 
     for code in codes:
         sym = to_tencent_symbol(code)
@@ -77,7 +77,7 @@ def _scan_holdings(codes: list[str], code_name: dict, sw: dict, cfg: dict, cache
             st["dunhua"] += 1
         if ch["short"]["state"] == "红":
             st["trend"] += 1
-        if b["status"] in ("70", "100"):
+        if active_structure(b):
             st["struct"] += 1
 
         base = {
@@ -108,8 +108,8 @@ def _scan_holdings(codes: list[str], code_name: dict, sw: dict, cfg: dict, cache
         if b["status"] == "dunhua" and pb["status"] != "dunhua":
             rows.append({**base, "kind": "dunhua"})
         # ③ 底部结构新形成（首次变为 70%/100%，含 70%→100% 升级）
-        new_struct = b["status"] in ("70", "100") and (
-            pb["status"] not in ("70", "100") or (pb["status"] == "70" and b["status"] == "100")
+        new_struct = active_structure(b) and (
+            not active_structure(pb) or (pb["status"] == "70" and b["status"] == "100")
         )
         if new_struct:
             rows.append({**base, "kind": "struct"})

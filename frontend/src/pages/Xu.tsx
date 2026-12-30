@@ -1,32 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
     Activity, BarChart3, Briefcase, CalendarClock,
-    FileText, Loader2, Play, RefreshCw, Save, Search, Sparkles, TrendingUp,
+    FileText, Loader2, Play, RefreshCw, Repeat, Save, Search, Sparkles, Star, TrendingUp, X,
 } from 'lucide-react'
 import {
     CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts'
 import { api } from '@/services/api'
+import XuStockCandles from '@/components/XuStockCandles'
+import XuPlanPanel from '@/components/XuPlanPanel'
+import XuStockCandleModal from '@/components/XuStockCandleModal'
+import { AdviceCell, IndicatorCells, PathBadge, PositionBadge, StatusBadge } from '@/components/XuIndicators'
+import type { XuStockCandleTarget } from '@/components/XuStockCandleModal'
 import { sortXuPortfolio, toggleXuSort } from '@/utils/xuPortfolioSort'
+import { favoriteNamesText, groupXuFavorites } from '@/utils/xuFavorites'
 import type {
-    StockSearchResult, XuChannel, XuCurvesResponse, XuMarketResponse, XuPortfolioItem, XuScanResponse,
+    StockSearchResult, XuChannel, XuCurvesResponse, XuEmIndustryStocksResponse, XuMarketResponse, XuPortfolioItem, XuScanResponse, XuSectorRotationResponse, XuSectorsLiveResponse, XuVolumePoolIndustryResponse,
     XuSectorCurveResponse, XuSectorRow, XuSectorScanResponse, XuSectorsOverviewResponse,
     XuSimulation, XuStockResponse,
 } from '@/types'
 
 // ──────────────────────────── 展示组件 ────────────────────────────
-const STATUS_STYLE: Record<string, { text: string; cls: string }> = {
-    '100': { text: '100%', cls: 'bg-rose-500/15 text-rose-500 dark:text-rose-400' },
-    '70': { text: '70%', cls: 'bg-amber-500/15 text-amber-600 dark:text-amber-400' },
-    dunhua: { text: '钝化', cls: 'bg-violet-500/15 text-violet-500 dark:text-violet-400' },
-    invalid: { text: '失效', cls: 'bg-slate-500/15 text-slate-500' },
-    idle: { text: '未触发', cls: 'bg-sky-500/15 text-sky-600 dark:text-sky-400' },
-    none: { text: '—', cls: 'bg-slate-500/10 text-slate-400' },
-}
-
-function StatusBadge({ status }: { status?: string }) {
-    const s = STATUS_STYLE[status || 'none'] || STATUS_STYLE.none
-    return <span className={`inline-flex px-2 py-0.5 rounded-md text-xs font-medium ${s.cls}`}>{s.text}</span>
+function LeaderTag({ rankCap, rankVol, volText = '量能龙头' }: { rankCap?: number; rankVol?: number; volText?: string }) {
+    const isCapLeader = rankCap != null && rankCap <= 20
+    if (!isCapLeader && rankVol !== 1) return null
+    return (
+        <span className="inline-flex items-center gap-1 ml-1 align-middle">
+            {isCapLeader && <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[10px] font-medium">龙头</span>}
+            {rankVol === 1 && <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-400 text-[10px] font-medium">{volText}</span>}
+        </span>
+    )
 }
 
 const STATE_COLOR: Record<string, string> = {
@@ -42,28 +45,6 @@ function TrendBadge({ channel }: { channel?: XuChannel }) {
             <span className={STATE_COLOR[channel.short?.state] || ''}>{channel.short?.state}</span>
         </span>
     )
-}
-
-function PathBadge({ path }: { path?: string }) {
-    if (!path) return <span className="text-slate-400">—</span>
-    const cls = path.startsWith('结构✅') ? 'text-rose-500' : path.startsWith('趋势✅') ? 'text-rose-400'
-        : path.includes('纠错') ? 'text-amber-500' : 'text-slate-400'
-    return <span className={`text-xs font-medium ${cls}`}>{path}</span>
-}
-
-function PositionBadge({ position }: { position?: string }) {
-    if (!position) return <span className="text-slate-400">—</span>
-    const cls = position === '满仓' ? 'bg-rose-500/15 text-rose-500'
-        : position === '6成' ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-            : position === '4成' ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
-                : 'bg-slate-500/15 text-slate-500'
-    return <span className={`inline-flex px-1.5 py-0.5 rounded text-xs ${cls}`}>{position}</span>
-}
-
-function AdviceCell({ text, detail }: { text?: string; detail?: string }) {
-    if (!text) return <span className="text-slate-400">—</span>
-    const cls = text.startsWith('★') ? 'text-rose-500' : text.startsWith('⚠') ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'
-    return <span className={`text-xs ${cls}`} title={detail || text}>{text}</span>
 }
 
 function fmt(v: unknown, digits = 2): string {
@@ -116,7 +97,13 @@ function SimulationCell({ sim, sim_text, sim_detail }: {
 }
 
 function SimulationNote() {
-    return <p className="text-xs text-slate-500">逐股模拟，非组合净值。策略与纯趋势按 10／6／4／0 成起步；收盘确认，次日开盘模拟成交（买入成本 0.03%，卖出 0.08%）。持有对照为同期间满仓不动。选择较早的截止日才有后续日线可模拟。</p>
+    return (
+        <div className="space-y-1 text-xs text-slate-500">
+            <p>逐股比较前复权日线，不是组合收益或老师实盘。按个股趋势 10／6／4／0 成起步，持有对照始终满仓。请选择有后续行情的截止日。</p>
+            <p>结构转折（70%）、直接确认（100%）或同日钝化加 9 触发模拟。顶部减半、短线未过时底部加 20 个百分点是模型假设，确认升级不重复交易。</p>
+            <p>收盘确认，下一可成交日开盘执行（买入成本 0.03%，卖出 0.08%）。未模拟大盘总仓位、分钟级配合或独立止损。</p>
+        </div>
+    )
 }
 
 function Spinner({ text }: { text: string }) {
@@ -205,16 +192,53 @@ function emptyRow(): JSX.Element {
 }
 
 const FWD_OPTIONS = [0, 1, 3, 5, 10, 20]
+const LEGACY_STOCK_FAVORITES_KEY = 'xu-stock-favorites'
+type StockFavorite = { code: string; name: string; industry?: string }
+
+function loadLegacyStockFavorites(): StockFavorite[] {
+    try {
+        const saved: unknown = JSON.parse(localStorage.getItem(LEGACY_STOCK_FAVORITES_KEY) || '[]')
+        if (!Array.isArray(saved)) return []
+        const valid = saved.filter((item): item is StockFavorite =>
+            typeof item?.code === 'string' && /^\d{6}$/.test(item.code) && typeof item?.name === 'string' && !!item.name.trim())
+        return valid.length === saved.length ? valid : []
+    } catch {
+        return []
+    }
+}
+
+async function copyTextToClipboard(text: string) {
+    try {
+        if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text)
+            return
+        }
+    } catch {
+        // fall through to legacy copy for browsers without clipboard permission
+    }
+    const textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    textarea.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(textarea)
+    if (!ok) throw new Error('复制失败')
+}
 
 // ──────────────────────────── 主页面 ────────────────────────────
-type TabKey = 'market' | 'sector' | 'stock' | 'portfolio' | 'scan'
+type TabKey = 'market' | 'plan' | 'rotation' | 'sector' | 'stock' | 'portfolio' | 'scan'
 
 const TABS: Array<{ key: TabKey; label: string; icon: typeof Activity }> = [
     { key: 'market', label: '大盘看板', icon: Activity },
+    { key: 'plan', label: '联动推演', icon: TrendingUp },
+    { key: 'rotation', label: '板块轮动', icon: Repeat },
     { key: 'sector', label: '板块扫描', icon: BarChart3 },
     { key: 'stock', label: '个股检查', icon: Search },
     { key: 'portfolio', label: '我的持仓', icon: Briefcase },
-    { key: 'scan', label: '买点扫描', icon: Sparkles },
+    { key: 'scan', label: '结构扫描', icon: Sparkles },
 ]
 
 export default function Xu() {
@@ -226,7 +250,23 @@ export default function Xu() {
     const [marketLoading, setMarketLoading] = useState(false)
     const [overview, setOverview] = useState<XuSectorsOverviewResponse | null>(null)
     const [overviewLoading, setOverviewLoading] = useState(false)
-    const [overviewSort, setOverviewSort] = useState<{ key: string; desc: boolean }>({ key: 'pct20', desc: true })
+    const [sectorLive, setSectorLive] = useState<XuSectorsLiveResponse | null>(null)
+    const [sectorLiveLoading, setSectorLiveLoading] = useState(false)
+    const [sectorLiveError, setSectorLiveError] = useState('')
+    const sectorLiveRequest = useRef(0)
+    // ── 板块轮动 ──
+    const [rotation, setRotation] = useState<XuSectorRotationResponse | null>(null)
+    const [rotationLoading, setRotationLoading] = useState(false)
+    const [rotationDays, setRotationDays] = useState(60)
+    const [rotationStart, setRotationStart] = useState('')
+    const [rotationEnd, setRotationEnd] = useState('')
+    const [overviewSort, setOverviewSort] = useState<{ key: string; desc: boolean }>({ key: 'mktcap', desc: true })
+    const [emIndustry, setEmIndustry] = useState('')
+    const emPanelRef = useRef<HTMLDivElement | null>(null)
+    const [emStocks, setEmStocks] = useState<XuEmIndustryStocksResponse | null>(null)
+    const [emPool, setEmPool] = useState<XuVolumePoolIndustryResponse | null>(null)
+    const [emStocksLoading, setEmStocksLoading] = useState(false)
+    const [candleTarget, setCandleTarget] = useState<XuStockCandleTarget | null>(null)
 
     // ── 板块扫描 ──
     const [industries, setIndustries] = useState<string[]>([])
@@ -244,6 +284,10 @@ export default function Xu() {
     const [stock, setStock] = useState<XuStockResponse | null>(null)
     const [stockMatches, setStockMatches] = useState<StockSearchResult[]>([])
     const [stockLoading, setStockLoading] = useState(false)
+    const [stockFavorites, setStockFavorites] = useState<StockFavorite[]>([])
+    const [favoritesLoading, setFavoritesLoading] = useState(true)
+    const [favoritesError, setFavoritesError] = useState('')
+    const [favoriteCopyStatus, setFavoriteCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle')
     const stockRequest = useRef(0)
 
     // ── 我的持仓 ──
@@ -276,13 +320,36 @@ export default function Xu() {
         api.getXuSavedPortfolio().then(async res => {
             let local: string[] = []
             try { local = JSON.parse(localStorage.getItem('xu-portfolio-tokens') || '[]') } catch { local = [] }
-            const merged = Array.from(new Set([...(res.tokens || []), ...local]))
+            const server = res.tokens || []
+            const merged = server.length ? server : local
             setTokensText(merged.join(' '))
-            if (merged.length !== (res.tokens || []).length) {
+            try { localStorage.setItem('xu-portfolio-tokens', JSON.stringify(merged)) } catch { /* ignore */ }
+            if (!server.length && merged.length) {
                 try { await api.saveXuPortfolio(merged, true) } catch { /* ignore */ }
             }
         }).catch(() => { /* ignore */ })
     }, [])
+
+    const loadStockFavorites = useCallback(async () => {
+        setFavoritesLoading(true)
+        setFavoritesError('')
+        try {
+            const legacy = loadLegacyStockFavorites()
+            const result = legacy.length
+                ? await api.addXuStockFavorites(legacy)
+                : await api.getXuStockFavorites()
+            setStockFavorites(result.items)
+            if (legacy.length) {
+                try { localStorage.removeItem(LEGACY_STOCK_FAVORITES_KEY) } catch { /* keep the legacy copy */ }
+            }
+        } catch (e) {
+            setFavoritesError(`收藏加载失败：${String((e as Error)?.message || e)}`)
+        } finally {
+            setFavoritesLoading(false)
+        }
+    }, [])
+
+    useEffect(() => { void loadStockFavorites() }, [loadStockFavorites])
 
     const loadMarket = useCallback(async (force = false) => {
         setMarketLoading(true); setError('')
@@ -293,15 +360,68 @@ export default function Xu() {
 
     const loadOverview = useCallback(async (force = false) => {
         setOverviewLoading(true); setError('')
-        try { setOverview(await api.getXuSectorsOverview({ force })) }
+        try { setOverview(await api.getXuEmSectorsOverview({ force })) }
         catch (e) { setError(`板块概览失败：${String((e as Error)?.message || e)}`) }
         finally { setOverviewLoading(false) }
     }, [])
 
+    const loadSectorLive = useCallback(async (force = false) => {
+        const request = ++sectorLiveRequest.current
+        setSectorLiveLoading(true); setSectorLiveError('')
+        try {
+            const res = await api.getXuEmSectorsLive({ force })
+            if (request !== sectorLiveRequest.current) return
+            setSectorLive(res)
+            if (res.error) setSectorLiveError(res.error)
+        } catch (e) {
+            if (request === sectorLiveRequest.current) setSectorLiveError(`实时板块涨幅失败：${String((e as Error)?.message || e)}`)
+        } finally {
+            if (request === sectorLiveRequest.current) setSectorLiveLoading(false)
+        }
+    }, [])
+
+    const openEmIndustry = useCallback(async (ind: string) => {
+        setEmIndustry(ind); setEmStocks(null); setEmPool(null); setEmStocksLoading(true); setError('')
+        window.setTimeout(() => {
+            try { emPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }) } catch { /* ignore */ }
+        }, 60)
+        try {
+            const [stocksRes, poolRes] = await Promise.all([
+                api.getXuEmIndustryStocks(ind),
+                api.getXuVolumePoolIndustry(ind).catch(() => null),
+            ])
+            setEmStocks(stocksRes)
+            setEmPool(poolRes)
+        }
+        catch (e) { setError(`行业精选股票失败：${String((e as Error)?.message || e)}`) }
+        finally { setEmStocksLoading(false) }
+    }, [])
+
+    const loadRotation = useCallback(async (force = false) => {
+        setRotationLoading(true); setError('')
+        try {
+            setRotation(await api.getXuSectorRotation({
+                days: rotationDays,
+                start: rotationStart || undefined,
+                end: rotationEnd || undefined,
+                force,
+            }))
+        } catch (e) { setError(`板块轮动数据失败：${String((e as Error)?.message || e)}`) }
+        finally { setRotationLoading(false) }
+    }, [rotationDays, rotationStart, rotationEnd])
+
     useEffect(() => {
         if (tab === 'market' && !market) void loadMarket()
         if (tab === 'market' && !overview) void loadOverview()
-    }, [tab, market, overview, loadMarket, loadOverview])
+        if (tab === 'rotation' && !rotation) void loadRotation()
+    }, [tab, market, overview, rotation, loadMarket, loadOverview, loadRotation])
+
+    useEffect(() => {
+        if (tab !== 'market') return
+        void loadSectorLive()
+        const timer = window.setInterval(() => { void loadSectorLive() }, 30000)
+        return () => window.clearInterval(timer)
+    }, [tab, loadSectorLive])
 
     // ── 板块扫描 ──
     const runSectorScan = async (force = false) => {
@@ -360,6 +480,36 @@ export default function Xu() {
         void runStock(code)
     }
 
+    const changeStockFavorite = async (item: StockFavorite, remove: boolean) => {
+        setFavoritesLoading(true)
+        setFavoritesError('')
+        try {
+            const result = remove
+                ? await api.deleteXuStockFavorite(item.code)
+                : await api.addXuStockFavorites([item])
+            setStockFavorites(result.items)
+        } catch (e) {
+            setFavoritesError(`收藏保存失败：${String((e as Error)?.message || e)}`)
+        } finally {
+            setFavoritesLoading(false)
+        }
+    }
+
+    const renderFavoriteButton = (item: StockFavorite) => {
+        const exists = stockFavorites.some(favorite => favorite.code === item.code)
+        return (
+            <button type="button"
+                className={`p-1 rounded hover:bg-amber-500/10 ${exists ? 'text-amber-500' : 'text-slate-400 hover:text-amber-500'}`}
+                aria-label={`${exists ? '取消收藏' : '收藏'}${item.name} ${item.code}`}
+                aria-pressed={exists}
+                title={exists ? '取消收藏' : '收藏到个股检查'}
+                disabled={favoritesLoading || !!favoritesError}
+                onClick={event => { event.stopPropagation(); void changeStockFavorite(item, exists) }}>
+                <Star className={`w-4 h-4 ${exists ? 'fill-current' : ''}`} />
+            </button>
+        )
+    }
+
     // ── 我的持仓 ──
     const parseTokens = (text: string): string[] =>
         text.split(/[\s,，;；、/|]+/).map(t => t.trim()).filter(Boolean)
@@ -405,24 +555,60 @@ export default function Xu() {
             const res = await api.getXuScan({ top_n: scanTopN, industries: inds, force })
             setScanResult(res)
             try { setScanCurves(await api.getXuCurves({ top_n: scanTopN, industries: inds })) } catch { /* ignore */ }
-        } catch (e) { setError(`买点扫描失败：${String((e as Error)?.message || e)}`) }
+        } catch (e) { setError(`结构扫描失败：${String((e as Error)?.message || e)}`) }
         finally { setScanLoading(false) }
     }
+
+    const sectorLiveMap = useMemo(() => new Map(
+        (sectorLive?.rows || []).map(row => [row.industry, row.pct ?? null] as const),
+    ), [sectorLive])
 
     // ── 板块概览排序 ──
     const sortedOverview = useMemo(() => {
         const rows = [...(overview?.rows || [])]
         const { key, desc } = overviewSort
+        const numOr = (v: unknown): number => {
+            const n = Number(v)
+            return v === null || v === undefined || v === '' || Number.isNaN(n) ? -Infinity : n
+        }
+        const statusRank: Record<string, number> = { '100': 5, '70': 4, dunhua: 3, invalid: 2, idle: 1, none: 0 }
+        const positionRank: Record<string, number> = { '满仓': 4, '6成': 3, '4成': 2, '空仓': 1 }
+        const valueOf = (r: Record<string, unknown>): number | string => {
+            switch (key) {
+                case 'industry': return String(r.industry || '')
+                case 'mktcap': return numOr(r.mktcap)
+                case 'close': return numOr(r.close)
+                case 'pct': return numOr(sectorLiveMap.get(String(r.industry)))
+                case 'pct5': return numOr(r.pct5)
+                case 'pct20': return numOr(r.pct20)
+                case 'pct30': return numOr(r.pct30)
+                case 'pct60': return numOr(r.pct60)
+                case 'pct90': return numOr(r.pct90)
+                case 'pct120': return numOr(r.pct120)
+                case 'breadth': return numOr(r.breadth)
+                case 'bottom_status': return statusRank[String(r.bottom_status || 'none')] ?? -1
+                case 'top_status': return statusRank[String(r.top_status || 'none')] ?? -1
+                case 'position': return positionRank[String(r.position || '')] ?? -1
+                case 'trend_text': return String(r.trend_text || '')
+                case 'td_text': return String(r.td_text || '')
+                case 'advice': return String(r.advice || '')
+                default: {
+                    const v = r[key]
+                    return v === null || v === undefined ? -Infinity : (typeof v === 'number' ? v : String(v))
+                }
+            }
+        }
         rows.sort((a, b) => {
-            const va = (a as Record<string, unknown>)[key]
-            const vb = (b as Record<string, unknown>)[key]
-            const na = va === null || va === undefined ? -Infinity : typeof va === 'string' ? va : Number(va)
-            const nb = vb === null || vb === undefined ? -Infinity : typeof vb === 'string' ? vb : Number(vb)
-            if (na === nb) return 0
-            return (na > nb ? 1 : -1) * (desc ? -1 : 1)
+            const va = valueOf(a as Record<string, unknown>)
+            const vb = valueOf(b as Record<string, unknown>)
+            if (va === vb) return 0
+            const cmp = typeof va === 'number' && typeof vb === 'number'
+                ? va - vb
+                : String(va).localeCompare(String(vb), 'zh-Hans-CN', { numeric: true })
+            return desc ? -cmp : cmp
         })
         return rows
-    }, [overview, overviewSort])
+    }, [overview, overviewSort, sectorLiveMap])
 
     const sortOverview = (key: string) =>
         setOverviewSort(prev => ({ key, desc: prev.key === key ? !prev.desc : true }))
@@ -437,7 +623,7 @@ export default function Xu() {
         <div className="space-y-6">
             <div className="flex items-center justify-between">
                 <h2 className="font-semibold text-slate-900 dark:text-slate-100">大盘看板</h2>
-                <button className="btn-secondary text-xs flex items-center gap-1" onClick={() => { void loadMarket(true); void loadOverview(true) }}>
+                <button className="btn-secondary text-xs flex items-center gap-1" onClick={() => { void loadMarket(true); void loadOverview(true); void loadSectorLive(true) }}>
                     <RefreshCw className="w-3.5 h-3.5" /> 刷新
                 </button>
             </div>
@@ -497,21 +683,59 @@ export default function Xu() {
 
             <div className="card space-y-3">
                 <div className="flex items-center justify-between">
-                    <h3 className="font-medium text-slate-900 dark:text-slate-100">板块概览（31 行业 · 板块自身数据）</h3>
-                    <span className="text-xs text-slate-400">{overview?.updated}</span>
+                    <div>
+                        <h3 className="font-medium text-slate-900 dark:text-slate-100">板块概览（东财二级行业 · 板块自身数据）</h3>
+                        <div className="text-xs text-slate-400">
+                            点击行业行查看该行业持仓；涨跌幅按交易日计算 · 数据日 {overview?.date || '—'}
+                            {' · '}实时涨幅：
+                            {sectorLive?.updated
+                                ? `${sectorLive.source || '实时行情'} ${sectorLive.updated}（每30秒刷新）`
+                                : sectorLiveLoading ? '加载中…' : '—'}
+                        </div>
+                        {sectorLiveError && <div className="text-xs text-rose-500" role="alert">{sectorLiveError}</div>}
+                    </div>
+                    <div className="text-right">
+                        <div className="text-xs text-slate-400">点击表头排序，再点切换升/降序</div>
+                        <div className="text-xs text-slate-400">{overview?.updated}</div>
+                    </div>
                 </div>
                 {overviewLoading && !overview ? <Spinner text="合成板块等权指数（首次较慢，约 1-3 分钟）..." /> : (
-                    <Table dense head={['行业', '收盘', '5日%', '20日%', '广度', '底部', '顶部', '趋势', '仓位', '九转', '建议']}>
+                    <Table dense sort={overviewSort} onSort={sortOverview} head={[
+                        { label: '行业', key: 'industry' }, { label: '总市值(亿)', key: 'mktcap' }, { label: '收盘', key: 'close' },
+                        { label: '实时涨幅%', key: 'pct' },
+                        { label: '5日%', key: 'pct5' }, { label: '20日%', key: 'pct20' },
+                        { label: '30日%', key: 'pct30' }, { label: '60日%', key: 'pct60' },
+                        { label: '90日%', key: 'pct90' }, { label: '120日%', key: 'pct120' },
+                        { label: '广度', key: 'breadth' }, { label: '底部', key: 'bottom_status' },
+                        { label: '顶部', key: 'top_status' }, { label: '趋势', key: 'trend_text' },
+                        { label: '仓位', key: 'position' }, { label: '九转', key: 'td_text' },
+                        { label: '建议', key: 'advice' },
+                    ]}>
                         {sortedOverview.length === 0 ? emptyRow() : sortedOverview.map(row => (
-                            <tr key={row.industry} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <tr key={row.industry} onClick={() => void openEmIndustry(row.industry)}
+                                className={`cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40 ${emIndustry === row.industry ? 'bg-blue-50/60 dark:bg-blue-900/10' : ''}`}>
                                 <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">
-                                    <button className="hover:text-blue-500" onClick={() => { setTab('sector'); setIndustry(row.industry); setTimeout(() => void runSectorScan(false), 0) }}>
+                                    <button type="button" className={`hover:text-blue-500 ${emIndustry === row.industry ? 'text-blue-500' : ''}`}>
                                         {row.industry}
                                     </button>
+                                    {row.selected != null && <span className="ml-1 text-[11px] text-slate-400">{row.selected}</span>}
                                 </td>
+                                <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(row.mktcap, 0)}</td>
                                 <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(row.close)}</td>
+                                {(() => {
+                                    const livePct = sectorLiveMap.get(row.industry)
+                                    return (
+                                        <td className={`px-2 py-1.5 ${(livePct || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}
+                                            title={livePct == null ? '实时涨幅暂不可用' : '成分股实时涨跌幅等权平均'}>
+                                            {fmtPct(livePct)}
+                                        </td>
+                                    )
+                                })()}
                                 <td className={`px-2 py-1.5 ${(row.pct5 || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{fmtPct(row.pct5)}</td>
                                 <td className={`px-2 py-1.5 ${(row.pct20 || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{fmtPct(row.pct20)}</td>
+                                {[row.pct30, row.pct60, row.pct90, row.pct120].map((pct, i) => (
+                                    <td key={i} className={`px-2 py-1.5 ${(pct || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{fmtPct(pct)}</td>
+                                ))}
                                 <td className="px-2 py-1.5 text-slate-500">{row.breadth == null ? '—' : `${row.breadth}%`}</td>
                                 <td className="px-2 py-1.5"><StatusBadge status={row.bottom_status} /></td>
                                 <td className="px-2 py-1.5"><StatusBadge status={row.top_status} /></td>
@@ -524,12 +748,236 @@ export default function Xu() {
                     </Table>
                 )}
                 <div className="flex gap-2 text-xs text-slate-400">
+                    <button className="hover:text-blue-500" onClick={() => sortOverview('mktcap')}>按总市值</button>
+                    <button className="hover:text-blue-500" onClick={() => sortOverview('pct')}>按实时涨幅</button>
                     <button className="hover:text-blue-500" onClick={() => sortOverview('pct20')}>按 20 日涨幅</button>
                     <button className="hover:text-blue-500" onClick={() => sortOverview('pct5')}>按 5 日涨幅</button>
                     <button className="hover:text-blue-500" onClick={() => sortOverview('breadth')}>按广度</button>
                     <button className="hover:text-blue-500" onClick={() => sortOverview('industry')}>按行业名</button>
                 </div>
             </div>
+
+            {emIndustry && (
+                <div ref={emPanelRef} className="card space-y-3 scroll-mt-4">
+                    <div className="flex items-start justify-between gap-2">
+                        <div>
+                            <h3 className="font-medium text-slate-900 dark:text-slate-100">「{emIndustry}」行业龙头前20 + 成交量前20（动态）</h3>
+                            <div className="text-xs text-slate-400">
+                                该行业沪深主板 {emStocks?.main_board_count ?? 0} 只 · 其中你的持仓 {emStocks?.holdings_count ?? 0} 只 · 数据日 {emStocks?.date || '—'} · 榜单按行业沪深主板排名，带「持仓」标记的为你的持仓 · 点击股票查看蜡烛图
+                            </div>
+                            {favoritesError && <div className="text-xs text-rose-500" role="alert">{favoritesError}</div>}
+                            {emStocks?.leaders?.cap && (
+                                <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                                    市值龙头：
+                                    <button type="button" className="font-medium text-amber-600 dark:text-amber-400 hover:underline"
+                                        onClick={() => setCandleTarget(emStocks.leaders!.cap!)}>{emStocks.leaders.cap.name}</button>
+                                    <span className="text-slate-400">（总市值 {fmt(emStocks.leaders.cap.mktcap)} 亿 · 沪深主板第1）</span>
+                                    {emStocks.leaders.volume && (
+                                        <>
+                                            <span className="mx-2 text-slate-300">|</span>
+                                            量能龙头：
+                                            <button type="button" className="font-medium text-sky-600 dark:text-sky-400 hover:underline"
+                                                onClick={() => setCandleTarget(emStocks.leaders!.volume!)}>{emStocks.leaders.volume.name}</button>
+                                            <span className="text-slate-400">（成交量 {fmt(emStocks.leaders.volume.volume, 0)} 手 · 沪深主板第1）</span>
+                                        </>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+                        <button className="btn-secondary text-xs" onClick={() => { setEmIndustry(''); setEmStocks(null); setEmPool(null) }}>收起</button>
+                    </div>
+                    {emStocksLoading ? <Spinner text="加载行业股票..." /> : (
+                        <>
+                            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                                行业涨停 · 沪深主板持仓（{emStocks?.limit_up?.items.length ?? 0} 只）
+                                {emStocks?.limit_up?.date ? ` · 统计日 ${emStocks.limit_up.date}` : ''}
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                                最近一次涨停统计，交易日16:30更新，非实时；结构指标按各自的指标日计算。
+                            </div>
+                            {emStocks?.limit_up?.error ? (
+                                <div className="text-xs text-slate-400">{emStocks.limit_up.error}</div>
+                            ) : (
+                                <Table dense head={['代码', '名称', '统计价', '涨幅%', '连板', '首封', '封单(万)', '炸板次数', '指标日',
+                                    '指标现价', '底部', '顶部', '趋势', '仓位', '九转', '路径', '建议', '量比', 'DIF', '纠错线', '级别']}>
+                                    {(!emStocks?.limit_up?.items.length) ? (
+                                        <tr><td colSpan={21} className="px-2 py-4 text-center text-slate-400 text-xs">该统计日此行业暂无主板持仓涨停</td></tr>
+                                    ) : emStocks.limit_up.items.map(h => (
+                                        <tr key={h.code} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                                            onClick={() => setCandleTarget({ code: h.code, name: h.name })}>
+                                            <td className="px-2 py-1.5 font-mono text-slate-500">{h.code}</td>
+                                            <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">
+                                                <button type="button" className="hover:text-blue-500"
+                                                    onClick={e => { e.stopPropagation(); setCandleTarget({ code: h.code, name: h.name }) }}>{h.name}</button>
+                                                <LeaderTag rankCap={h.rank_cap} rankVol={h.rank_vol} />
+                                            </td>
+                                            <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(h.limit_up.price)}</td>
+                                            <td className={`px-2 py-1.5 ${(h.limit_up.pct || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{fmtPct(h.limit_up.pct)}</td>
+                                            <td className="px-2 py-1.5 text-slate-500">{h.limit_up.limit_days || '—'}</td>
+                                            <td className="px-2 py-1.5 text-slate-500">{h.limit_up.first_seal || '—'}</td>
+                                            <td className="px-2 py-1.5 text-slate-500">{h.limit_up.seal_fund == null ? '—' : fmt(h.limit_up.seal_fund / 10000, 0)}</td>
+                                            <td className="px-2 py-1.5 text-slate-500">{h.limit_up.break_times ?? '—'}</td>
+                                            <td className="px-2 py-1.5 text-slate-500 whitespace-nowrap">{h.indicator?.asof || '—'}</td>
+                                            <IndicatorCells ind={h.indicator} />
+                                            <td className="px-2 py-1.5 text-slate-400 text-[11px] max-w-[120px] truncate" title={h.indicator?.level || ''}>{h.indicator?.level || '—'}</td>
+                                        </tr>
+                                    ))}
+                                </Table>
+                            )}
+                            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                                连续5个交易日成交量前10 · 沪深主板持仓（{emStocks?.volume_streak?.items.length ?? 0} 只）
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                                按当前行业和持仓逐日排名，五天均进入前10；使用日K缓存，盘中不计当日。
+                                {emStocks?.volume_streak?.dates.length
+                                    ? ` 统计区间：${emStocks.volume_streak.dates[0]} 至 ${emStocks.volume_streak.dates[emStocks.volume_streak.dates.length - 1]}。`
+                                    : ''}
+                            </div>
+                            {emStocks?.volume_streak?.error ? (
+                                <div className="text-xs text-amber-600 dark:text-amber-400">{emStocks.volume_streak.error}</div>
+                            ) : emStocks?.volume_streak && (
+                                <>
+                                    {emStocks.volume_streak.warning && (
+                                        <div className="text-xs text-amber-600 dark:text-amber-400">
+                                            {emStocks.volume_streak.warning}
+                                            {emStocks.volume_streak.coverage.some(d => d.missing > 0) &&
+                                                `（缺失：${emStocks.volume_streak.coverage.filter(d => d.missing > 0).map(d => `${d.date} ${d.missing}只`).join('、')}）`}
+                                        </div>
+                                    )}
+                                    <Table dense head={['代码', '名称', ...emStocks.volume_streak.dates.map(d => `${d.slice(5)}排名`),
+                                        '末日成交量(手)', '指标日', '指标现价', '底部', '顶部', '趋势', '仓位', '九转', '路径', '建议', '量比', 'DIF', '纠错线', '级别']}>
+                                        {emStocks.volume_streak.items.length === 0 ? (
+                                            <tr><td colSpan={emStocks.volume_streak.dates.length + 16} className="px-2 py-4 text-center text-slate-400 text-xs">
+                                                {emStocks.volume_streak.warning ? '暂无可确定符合条件的股票' : '该行业暂无连续5个交易日成交量前10的主板持仓'}
+                                            </td></tr>
+                                        ) : emStocks.volume_streak.items.map(h => (
+                                            <tr key={h.code} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                                                onClick={() => setCandleTarget({ code: h.code, name: h.name })}>
+                                                <td className="px-2 py-1.5 font-mono text-slate-500">{h.code}</td>
+                                                <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">
+                                                    <button type="button" className="hover:text-blue-500"
+                                                        onClick={e => { e.stopPropagation(); setCandleTarget({ code: h.code, name: h.name }) }}>{h.name}</button>
+                                                    <LeaderTag rankCap={h.rank_cap} rankVol={h.rank_vol} />
+                                                </td>
+                                                {h.daily_volume_ranks.map(day => (
+                                                    <td key={day.date} className="px-2 py-1.5 text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                                                        title={`${day.date} 成交量 ${fmt(day.volume, 0)} 手${day.rank !== day.rank_max ? '；缺失数据导致排名为区间' : ''}`}>
+                                                        {day.rank === day.rank_max ? day.rank : `${day.rank}–${day.rank_max}`}
+                                                    </td>
+                                                ))}
+                                                <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(h.daily_volume_ranks[h.daily_volume_ranks.length - 1]?.volume, 0)}</td>
+                                                <td className="px-2 py-1.5 text-slate-500 whitespace-nowrap">{h.indicator?.asof || '—'}</td>
+                                                <IndicatorCells ind={h.indicator} />
+                                                <td className="px-2 py-1.5 text-slate-400 text-[11px] max-w-[120px] truncate" title={h.indicator?.level || ''}>{h.indicator?.level || '—'}</td>
+                                            </tr>
+                                        ))}
+                                    </Table>
+                                </>
+                            )}
+                            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                                自选股池 · 前一交易日成交量前20（沪深主板持仓）{emPool?.date ? `（${emPool.date}）` : ''}
+                            </div>
+                            {emPool?.error ? (
+                                <div className="text-xs text-slate-400">{emPool.error}</div>
+                            ) : (
+                                <Table dense head={['排名', '代码', '名称', '成交量(手)', '成交额(万)', '总市值(亿)', '换手率%', '涨跌幅%']}>
+                                    {(!emPool?.stocks?.length) ? (
+                                        <tr><td colSpan={8} className="px-2 py-4 text-center text-slate-400 text-xs">暂无自选股池数据</td></tr>
+                                    ) : emPool.stocks.map(p => (
+                                        <tr key={p.code} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                                            onClick={() => setCandleTarget({ code: p.code, name: p.name })}>
+                                            <td className="px-2 py-1.5 text-slate-500">{p.rank_vol}</td>
+                                            <td className="px-2 py-1.5 font-mono text-slate-500">{p.code}</td>
+                                            <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">
+                                                <button type="button" className="hover:text-blue-500"
+                                                    onClick={e => { e.stopPropagation(); setCandleTarget({ code: p.code, name: p.name }) }}>{p.name}</button>
+                                                <LeaderTag rankCap={p.rank_cap} rankVol={p.rank_vol} volText="昨日量能龙头" />
+                                            </td>
+                                            <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(p.volume, 0)}</td>
+                                            <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(p.amount_wan, 0)}</td>
+                                            <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(p.mktcap)}</td>
+                                            <td className="px-2 py-1.5 text-slate-500">{fmt(p.turnover)}</td>
+                                            <td className={`px-2 py-1.5 ${(p.pct || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{fmtPct(p.pct)}</td>
+                                        </tr>
+                                    ))}
+                                </Table>
+                            )}
+                            {emPool?.llm?.summary && (
+                                <div className="text-[11px] text-slate-400">
+                                    模型维护说明（{emPool.llm.model || '本地模型'} · {emPool.llm.updated || '—'}）：{emPool.llm.summary}
+                                </div>
+                            )}
+                            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                                行业龙头 · 沪深主板市值前20（{emStocks?.leaders?.cap_list?.length ?? 0} 只）
+                            </div>
+                            {(emStocks?.main_board_count ?? 0) > 0 && (emStocks?.leaders?.cap_list?.length ?? 0) < 20 && (
+                                <div className="text-[11px] text-amber-600 dark:text-amber-400">
+                                    该行业沪深主板仅有 {emStocks?.main_board_count} 只股票，已全部列出，无法凑满20只。
+                                </div>
+                            )}
+                            <Table dense head={['收藏', '排名', '代码', '名称', '板块', '总市值(亿)', '成交量(手)', '换手率%', '涨跌幅%', '现价', '底部', '顶部', '趋势', '仓位', '九转', '路径', '建议', '量比', 'DIF', '纠错线', '级别']}>
+                                {(!emStocks?.leaders?.cap_list?.length) ? (
+                                    <tr><td colSpan={21} className="px-2 py-4 text-center text-slate-400 text-xs">该行业暂无沪深主板持仓</td></tr>
+                                ) : emStocks.leaders.cap_list.map(h => (
+                                    <tr key={h.code} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                                        onClick={() => setCandleTarget({ code: h.code, name: h.name })}>
+                                        <td className="px-2 py-1.5">{renderFavoriteButton({ code: h.code, name: h.name })}</td>
+                                        <td className="px-2 py-1.5 text-slate-500">{h.rank_cap}</td>
+                                        <td className="px-2 py-1.5 font-mono text-slate-500">{h.code}</td>
+                                        <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">
+                                            <button type="button" className="hover:text-blue-500"
+                                                onClick={e => { e.stopPropagation(); setCandleTarget({ code: h.code, name: h.name }) }}>{h.name}</button>
+                                            <LeaderTag rankCap={h.rank_cap} rankVol={h.rank_vol} />
+                                            {h.held && <span className="ml-1 px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-600 dark:text-blue-400 text-[10px] font-medium">持仓</span>}
+                                        </td>
+                                        <td className="px-2 py-1.5 text-slate-500">{h.market || '—'}</td>
+                                        <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(h.mktcap)}</td>
+                                        <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(h.volume, 0)}</td>
+                                        <td className="px-2 py-1.5 text-slate-500">{fmt(h.turnover)}</td>
+                                        <td className={`px-2 py-1.5 ${(h.pct || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{fmtPct(h.pct)}</td>
+                                        <IndicatorCells ind={h.indicator} />
+                                        <td className="px-2 py-1.5 text-slate-400 text-[11px] max-w-[120px] truncate" title={h.indicator?.level || ''}>{h.indicator?.level || '—'}</td>
+                                    </tr>
+                                ))}
+                            </Table>
+                            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                                成交量前20 · 沪深主板动态（{emStocks?.leaders?.volume_list?.length ?? 0} 只）
+                            </div>
+                            {(emStocks?.main_board_count ?? 0) > 0 && (emStocks?.leaders?.volume_list?.length ?? 0) < 20 && (
+                                <div className="text-[11px] text-amber-600 dark:text-amber-400">
+                                    该行业沪深主板仅有 {emStocks?.main_board_count} 只股票，已全部列出，无法凑满20只。
+                                </div>
+                            )}
+                            <Table dense head={['收藏', '排名', '代码', '名称', '板块', '成交量(手)', '成交额(万)', '总市值(亿)', '换手率%', '涨跌幅%', '现价', '底部', '顶部', '趋势', '仓位', '九转', '路径', '建议', '量比', 'DIF', '纠错线', '级别']}>
+                                {(!emStocks?.leaders?.volume_list?.length) ? (
+                                    <tr><td colSpan={22} className="px-2 py-4 text-center text-slate-400 text-xs">该行业暂无沪深主板持仓</td></tr>
+                                ) : emStocks.leaders.volume_list.map(h => (
+                                    <tr key={h.code} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                                        onClick={() => setCandleTarget({ code: h.code, name: h.name })}>
+                                        <td className="px-2 py-1.5">{renderFavoriteButton({ code: h.code, name: h.name })}</td>
+                                        <td className="px-2 py-1.5 text-slate-500">{h.rank_vol}</td>
+                                        <td className="px-2 py-1.5 font-mono text-slate-500">{h.code}</td>
+                                        <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">
+                                            <button type="button" className="hover:text-blue-500"
+                                                onClick={e => { e.stopPropagation(); setCandleTarget({ code: h.code, name: h.name }) }}>{h.name}</button>
+                                            <LeaderTag rankCap={h.rank_cap} rankVol={h.rank_vol} />
+                                            {h.held && <span className="ml-1 px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-600 dark:text-blue-400 text-[10px] font-medium">持仓</span>}
+                                        </td>
+                                        <td className="px-2 py-1.5 text-slate-500">{h.market || '—'}</td>
+                                        <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(h.volume, 0)}</td>
+                                        <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(h.amount_wan, 0)}</td>
+                                        <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(h.mktcap)}</td>
+                                        <td className="px-2 py-1.5 text-slate-500">{fmt(h.turnover)}</td>
+                                        <td className={`px-2 py-1.5 ${(h.pct || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{fmtPct(h.pct)}</td>
+                                        <IndicatorCells ind={h.indicator} />
+                                        <td className="px-2 py-1.5 text-slate-400 text-[11px] max-w-[120px] truncate" title={h.indicator?.level || ''}>{h.indicator?.level || '—'}</td>
+                                    </tr>
+                                ))}
+                            </Table>
+                        </>
+                    )}
+                </div>
+            )}
         </div>
     )
 
@@ -579,7 +1027,7 @@ export default function Xu() {
                     </div>
                     <label className="flex items-center gap-1.5 text-xs text-slate-500 h-9">
                         <input type="checkbox" checked={sectorSimulate} onChange={e => setSectorSimulate(e.target.checked)} />
-                        规则模拟
+                        日线规则模拟
                     </label>
                     <button className="btn-primary h-9 flex items-center gap-1.5 text-sm" disabled={sectorLoading || !industry} onClick={() => void runSectorScan(false)}>
                         {sectorLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />} 扫描
@@ -678,7 +1126,7 @@ export default function Xu() {
                 <div className="text-xs text-slate-500 dark:text-slate-400">{s.label}</div>
                 <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
                     <div className="text-slate-400">失效线(DIF)</div><div className="text-slate-600 dark:text-slate-300">{fmt(s.fail_line, 3)}</div>
-                    <div className="text-slate-400">纠错线</div><div className="text-slate-600 dark:text-slate-300">{fmt(s.correction_line)}</div>
+                    <div className="text-slate-400">纠错标准</div><div className="text-slate-600 dark:text-slate-300">{s.status === '70' ? 'DIF 反向转折' : fmt(s.correction_line)}</div>
                     <div className="text-slate-400">级别</div><div className="text-slate-600 dark:text-slate-300">{s.level || '—'}</div>
                     <div className="text-slate-400">DIF 转折</div><div className="text-slate-600 dark:text-slate-300">{s.turned ? (s.turn_date || '是') : '否'}</div>
                     <div className="text-slate-400">金叉/死叉</div><div className="text-slate-600 dark:text-slate-300">{s.golden ? (s.golden_date || '是') : '否'}</div>
@@ -688,12 +1136,12 @@ export default function Xu() {
                 </div>
                 {s.ref && (
                     <div className="text-[11px] text-slate-400 border-t border-slate-100 dark:border-slate-800 pt-2">
-                        参照段：{s.ref.seg_start} ~ {s.ref.seg_end}（极值 {fmt(s.ref.ext)} / 收盘 {fmt(s.ref.ext_close)} / DIF {fmt(s.ref.ext_dif, 3)}）
+                        参照段：{s.ref.seg_start} ~ {s.ref.seg_end}（收盘极值 {fmt(s.ref.ext_close)} / 对应 DIF {fmt(s.ref.ext_dif, 3)}）
                     </div>
                 )}
                 {s.floor && (
                     <div className="text-[11px] text-sky-500">
-                        地板参照：{fmt(s.floor.ext_close)}（收盘）/ {fmt(s.floor.ext)}（{title.includes('底') ? '低' : '高'}点）· {s.floor.ext_date}
+                        收盘参照：{fmt(s.floor.ext_close)} · {s.floor.ext_date}
                     </div>
                 )}
                 {(s.deeper_refs?.length || 0) > 0 && (
@@ -705,8 +1153,76 @@ export default function Xu() {
         )
     }
 
+    const groupedStockFavorites = useMemo(() => groupXuFavorites(stockFavorites), [stockFavorites])
+
+    const copyFavoriteNames = async () => {
+        const names = favoriteNamesText(groupedStockFavorites.flatMap(group => group.items))
+        if (!names) return
+        try {
+            await copyTextToClipboard(names)
+            setFavoriteCopyStatus('copied')
+        } catch {
+            setFavoriteCopyStatus('error')
+        }
+        window.setTimeout(() => setFavoriteCopyStatus('idle'), 2000)
+    }
+
     const renderStock = () => (
-        <div className="space-y-6">
+        <div className="grid grid-cols-1 md:grid-cols-[230px_minmax(0,1fr)] gap-4 items-start">
+            <aside className="card space-y-3 md:sticky md:top-4" aria-label="收藏的个股">
+                <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-medium text-slate-900 dark:text-slate-100">收藏的个股</h3>
+                    <div className="flex items-center gap-2">
+                        <span className="text-xs text-slate-400">{stockFavorites.length} 只</span>
+                        <button type="button" className="text-xs text-blue-500 hover:underline disabled:text-slate-400 disabled:no-underline disabled:cursor-not-allowed"
+                            title="复制全部收藏股票名称（每行一个）"
+                            disabled={!stockFavorites.length || favoritesLoading}
+                            onClick={() => void copyFavoriteNames()}>
+                            {favoriteCopyStatus === 'copied' ? '已复制' : favoriteCopyStatus === 'error' ? '复制失败' : '复制名称'}
+                        </button>
+                    </div>
+                </div>
+                <p className="text-xs text-slate-400">点击股票重新分析</p>
+                {favoritesError && <div className="text-sm text-rose-500" role="alert">
+                    {favoritesError} <button type="button" className="underline" onClick={() => void loadStockFavorites()}>重试</button>
+                </div>}
+                {favoritesLoading && stockFavorites.length === 0 ? (
+                    <p className="text-sm text-slate-400">正在加载收藏...</p>
+                ) : !favoritesError && stockFavorites.length === 0 ? (
+                    <p className="text-sm text-slate-400">暂无收藏，搜索个股后点击「收藏」添加。</p>
+                ) : (
+                    <div className="max-h-64 md:max-h-[70vh] overflow-y-auto space-y-3">
+                        {groupedStockFavorites.map(group => (
+                            <section key={group.industry} aria-label={`${group.industry}行业收藏`}>
+                                <div className="flex items-center justify-between gap-2 px-2 py-1 mb-1 rounded bg-slate-100/70 dark:bg-slate-800/70 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                    <span className="truncate" title={group.industry}>{group.industry}</span>
+                                    <span className="shrink-0">{group.items.length} 只</span>
+                                </div>
+                                <ul className="space-y-1">
+                                    {group.items.map(item => (
+                                        <li key={item.code} className={`flex items-center rounded-lg ${stock?.code === item.code ? 'bg-blue-500/10' : 'hover:bg-slate-100 dark:hover:bg-slate-800/60'}`}>
+                                            <button type="button" className="flex-1 min-w-0 px-3 py-2 text-left text-sm text-slate-700 dark:text-slate-200 hover:text-blue-500"
+                                                aria-current={stock?.code === item.code ? 'true' : undefined}
+                                                onClick={() => openStock(item.code)}>
+                                                <span className="block truncate font-medium">{item.name}</span>
+                                                <span className="block font-mono text-xs text-slate-400">{item.code}</span>
+                                            </button>
+                                            <button type="button" className="p-2 text-slate-400 hover:text-rose-500"
+                                                aria-label={`取消收藏${item.name} ${item.code}`}
+                                                disabled={favoritesLoading || !!favoritesError}
+                                                onClick={() => void changeStockFavorite(item, true)}>
+                                                <X className="w-4 h-4" />
+                                            </button>
+                                        </li>
+                                    ))}
+                                </ul>
+                            </section>
+                        ))}
+                    </div>
+                )}
+            </aside>
+
+            <div className="min-w-0 space-y-6">
             <div className="card space-y-3">
                 <form className="flex flex-wrap items-center gap-3" onSubmit={e => { e.preventDefault(); void runStock() }}>
                     <div className="relative flex-1 min-w-[220px]">
@@ -740,7 +1256,7 @@ export default function Xu() {
                         </ul>
                     </div>
                 )}
-                <div className="text-xs text-slate-400">全量徐氏分析：参照段 / 失效线 / 纠错线 / 级别 / 九转 / 均线 / 反弹框 + 双路径判定 + 操作计划</div>
+                <div className="text-xs text-slate-400">结构与趋势用前复权日线，下方行情图不复权。盘中信号待收盘确认，个股仓位仅为趋势基准，不决定组合总仓位。</div>
             </div>
 
             {stockLoading && <Spinner text="查询分析中..." />}
@@ -755,7 +1271,19 @@ export default function Xu() {
                                 <span className={`text-sm ${(stock.pct || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{fmtPct(stock.pct)}</span>
                                 {stock.industry && <span className="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">{stock.industry}</span>}
                             </div>
-                            <span className="text-xs text-slate-400">asof {stock.asof}</span>
+                            <div className="flex items-center gap-3">
+                                <span className="text-xs text-slate-400">asof {stock.asof}</span>
+                                <button type="button" className="btn-secondary flex items-center gap-1.5 text-sm"
+                                    aria-pressed={stockFavorites.some(item => item.code === stock.code)}
+                                    disabled={favoritesLoading || !!favoritesError}
+                                    onClick={() => {
+                                        const exists = stockFavorites.some(item => item.code === stock.code)
+                                        void changeStockFavorite({ code: stock.code, name: stock.name || stock.code }, exists)
+                                    }}>
+                                    <Star className="w-4 h-4" />
+                                    {stockFavorites.some(item => item.code === stock.code) ? '取消收藏' : '收藏'}
+                                </button>
+                            </div>
                         </div>
                         <div className={`text-sm font-medium ${stock.verdict?.startsWith('★') ? 'text-rose-500' : stock.verdict?.startsWith('⚠') ? 'text-amber-600 dark:text-amber-400' : 'text-slate-600 dark:text-slate-300'}`}>
                             {stock.verdict}
@@ -796,9 +1324,8 @@ export default function Xu() {
                     </div>
 
                     <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                        <div className="card space-y-2 lg:col-span-2">
-                            <div className="font-medium text-slate-900 dark:text-slate-100 text-sm">近一年走势</div>
-                            <MiniCurve points={(stock.index || []) as unknown as Array<Record<string, unknown>>} />
+                        <div className="lg:col-span-2 min-w-0">
+                            <XuStockCandles code={stock.code} />
                         </div>
                         <div className="space-y-4">
                             <div className="card space-y-2">
@@ -833,6 +1360,7 @@ export default function Xu() {
                 </>
             )}
             {stock?.error && <ErrorBox text={stock.error} />}
+            </div>
         </div>
     )
 
@@ -862,7 +1390,7 @@ export default function Xu() {
                     </div>
                     <label className="flex items-center gap-1.5 text-xs text-slate-500 h-9">
                         <input type="checkbox" checked={portfolioSimulate} onChange={e => setPortfolioSimulate(e.target.checked)} />
-                        规则模拟
+                        日线规则模拟
                     </label>
                     <button className="btn-primary h-9 px-4 text-sm flex items-center gap-1.5" disabled={portfolioLoading} onClick={() => void runPortfolio(false)}>
                         {portfolioLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />} 分析持仓
@@ -926,6 +1454,121 @@ export default function Xu() {
         </div>
     )
 
+    const renderRotation = () => {
+        const dates = rotation?.dates || []
+        const inds = rotation?.industries || []
+        const heatmapInds = [...inds].sort((a, b) => (b.mktcap || 0) - (a.mktcap || 0))
+        return (
+            <div className="space-y-6">
+                <div className="flex items-center justify-between">
+                    <div>
+                        <h2 className="font-semibold text-slate-900 dark:text-slate-100">板块轮动</h2>
+                        <div className="text-xs text-slate-400">东财二级行业 · 等权合成指数 · 可选择时间段查看板块每日涨跌与区间排行</div>
+                    </div>
+                    <button className="btn-secondary text-xs flex items-center gap-1" onClick={() => void loadRotation(true)}>
+                        <RefreshCw className="w-3.5 h-3.5" /> 刷新
+                    </button>
+                </div>
+
+                <div className="card space-y-3">
+                    <div className="flex flex-wrap items-end gap-3">
+                        <div>
+                            <label className="block text-xs text-slate-400 mb-1">快速区间</label>
+                            <select className="input h-9" value={rotationDays} onChange={e => { setRotationDays(Number(e.target.value)); setRotationStart(''); setRotationEnd('') }}>
+                                <option value={20}>近 20 日</option>
+                                <option value={40}>近 40 日</option>
+                                <option value={60}>近 60 日</option>
+                                <option value={120}>近 120 日</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label className="block text-xs text-slate-400 mb-1">开始日期</label>
+                            <input type="date" className="input h-9" value={rotationStart} onChange={e => setRotationStart(e.target.value)} />
+                        </div>
+                        <div>
+                            <label className="block text-xs text-slate-400 mb-1">结束日期</label>
+                            <input type="date" className="input h-9" value={rotationEnd} onChange={e => setRotationEnd(e.target.value)} />
+                        </div>
+                        <button className="btn-primary h-9 px-4 text-sm flex items-center gap-1.5" disabled={rotationLoading} onClick={() => void loadRotation(false)}>
+                            {rotationLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />} 查询
+                        </button>
+                    </div>
+                    {rotation?.start && (
+                        <div className="text-xs text-slate-400">
+                            区间 {rotation.start} ~ {rotation.end}（{rotation.days} 个交易日）· 行业 {rotation.count} 个 · 数据日 {rotation.date} · 更新 {rotation.updated}
+                        </div>
+                    )}
+                </div>
+
+                {rotationLoading && !rotation ? <Spinner text="计算板块轮动（首次约 30 秒）..." /> : rotation?.error ? (
+                    <div className="card text-sm text-rose-500">{rotation.error}</div>
+                ) : (
+                    <>
+                        <div className="card space-y-3">
+                            <div className="flex items-center justify-between">
+                                <h3 className="font-medium text-slate-900 dark:text-slate-100">每日涨跌热力图（%，红涨绿跌）</h3>
+                                <span className="text-xs text-slate-400">按总市值从高到低 · 共 {inds.length} 个行业</span>
+                            </div>
+                            <div className="overflow-x-auto max-h-[520px] overflow-y-auto">
+                                <table className="text-[10px] border-separate border-spacing-0">
+                                    <thead>
+                                        <tr>
+                                            {dates.map(dt => (
+                                                <th key={dt} className="px-0.5 py-1 font-normal text-slate-400 whitespace-nowrap" style={{ minWidth: 26 }}>{dt.slice(5)}</th>
+                                            ))}
+                                            <th className="sticky right-0 z-10 bg-white dark:bg-slate-900 px-2 py-1 text-right font-medium text-slate-500 border-l border-slate-200 dark:border-slate-700/60">行业</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {heatmapInds.map(it => (
+                                            <tr key={it.industry}>
+                                                {it.daily.map((v, i) => {
+                                                    if (v === null || v === undefined) return <td key={i} className="px-0.5 py-0.5" />
+                                                    const alpha = Math.min(0.85, Math.abs(v) / 5 * 0.8 + 0.08)
+                                                    const bg = v >= 0 ? `rgba(244,63,94,${alpha})` : `rgba(16,185,129,${alpha})`
+                                                    return (
+                                                        <td key={i} title={`${it.industry} ${dates[i]} ${v.toFixed(2)}%`} style={{ background: bg }}
+                                                            className="px-0.5 py-0.5 text-center text-[9px] text-slate-800 dark:text-slate-100">{v.toFixed(1)}</td>
+                                                    )
+                                                })}
+                                                <td className="sticky right-0 z-10 bg-white dark:bg-slate-900 px-2 py-0.5 whitespace-nowrap text-right font-medium text-slate-600 dark:text-slate-300 border-l border-slate-200 dark:border-slate-700/60">{it.industry}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div className="card space-y-3">
+                            <h3 className="font-medium text-slate-900 dark:text-slate-100">区间排行（按区间涨幅）</h3>
+                            <Table dense head={['排名', '行业', '区间涨幅%', '5日涨幅%', '期初排名', '期末排名', '排名变化', '成分股', '总市值(亿)']}>
+                                {inds.map((it, idx) => (
+                                    <tr key={it.industry} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                        <td className="px-2 py-1.5 text-slate-500">{idx + 1}</td>
+                                        <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">{it.industry}</td>
+                                        <td className={`px-2 py-1.5 ${(it.period_return || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{fmtPct(it.period_return)}</td>
+                                        <td className={`px-2 py-1.5 ${(it.return_5d || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{it.return_5d == null ? '—' : fmtPct(it.return_5d)}</td>
+                                        <td className="px-2 py-1.5 text-slate-500">{it.rank_start ?? '—'}</td>
+                                        <td className="px-2 py-1.5 text-slate-500">{it.rank_end ?? '—'}</td>
+                                        <td className="px-2 py-1.5">
+                                            {it.rank_change == null ? '—' : (
+                                                <span className={it.rank_change > 0 ? 'text-rose-500' : it.rank_change < 0 ? 'text-emerald-500' : 'text-slate-400'}>
+                                                    {it.rank_change > 0 ? '▲' : it.rank_change < 0 ? '▼' : '—'} {Math.abs(it.rank_change)}
+                                                </span>
+                                            )}
+                                        </td>
+                                        <td className="px-2 py-1.5 text-slate-500">{it.members}</td>
+                                        <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(it.mktcap, 0)}</td>
+                                    </tr>
+                                ))}
+                            </Table>
+                        </div>
+                    </>
+                )}
+            </div>
+        )
+    }
+
     const renderScan = () => (
         <div className="space-y-6">
             <div className="card space-y-3">
@@ -956,7 +1599,7 @@ export default function Xu() {
                         <RefreshCw className="w-3.5 h-3.5" /> 强制刷新
                     </button>
                 </div>
-                <div className="text-xs text-slate-400">全市场扫描：31 行业 × 市值前 N 只 → 行业汇总 + 第一梯队（100%/70%）+ 第二梯队（钝化）+ 行业曲线对比（首次较慢，约 3-8 分钟）</div>
+                <div className="text-xs text-slate-400">各行业按当前市值取前 N 只，扫描前复权日线。第一梯队为未纠错的 70%／100% 底部结构，第二梯队为钝化。入选不等于当日买点。</div>
             </div>
 
             {scanLoading && <Spinner text="扫描全市场中（首次需拉取大量K线，请耐心等待）..." />}
@@ -1088,10 +1731,15 @@ export default function Xu() {
             {error && <ErrorBox text={error} />}
 
             {tab === 'market' && renderMarket()}
+            <div hidden={tab !== 'plan'}><XuPlanPanel onStock={openStock} /></div>
+            {tab === 'rotation' && renderRotation()}
             {tab === 'sector' && renderSector()}
             {tab === 'stock' && renderStock()}
             {tab === 'portfolio' && renderPortfolio()}
             {tab === 'scan' && renderScan()}
+            {candleTarget && <XuStockCandleModal target={candleTarget}
+                onClose={() => setCandleTarget(null)}
+                onInspect={code => { setCandleTarget(null); openStock(code) }} />}
         </div>
     )
 }

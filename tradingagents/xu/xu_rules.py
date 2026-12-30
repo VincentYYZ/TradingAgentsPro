@@ -2,7 +2,7 @@
 """徐老师结构引擎：钝化 → DIF 转折(70%) → 金叉/死叉(100%) → 纠错。
 
 课程口径（8.6 结构量化标准 / 8.1 趋势为王结构修边 / 8.3 定量结构）：
-- 钝化：价格创新低/新高 + DIF 不创新低/新高（两位有效数字比较）；角线 ≥2 根；两段之间有反向角线
+- 钝化：收盘价创新低/新高 + DIF 不创新低/新高（两位有效数字比较）；角线 ≥2 根；两段之间有反向角线
 - 参照段选择：从最近同色角线段向前搜索（钝化可间隔峰值）——
     · 找到「价格已破 + DIF 未新低」的段 → 钝化成立（可多个参照，级别不同）
     · 遇到「价格未破」的段 → 它就是当前下跌正在测试的"地板"，停止搜索（未触发状态）
@@ -41,23 +41,14 @@ MAX_SKIP = 3     # 连续 N 个「价格新高/低但 DIF 不配合」的峰值�
 
 
 def _extreme_in_seg(seg: dict, values, closes, dif, mode: str) -> dict:
-    """段内极值（低/高）及其收盘口径极值、对应 DIF。"""
+    """以收盘极值定位参照日；盘中高低点只用于展示和反弹框。"""
     s, e = seg["start"], seg["end"]
-    if mode == "low":
-        i = s + int(np.argmin(values[s : e + 1]))
-        ci = s + int(np.argmin(closes[s : e + 1]))
-        ext, ext_close = float(values[i]), float(closes[ci])
-        ext_dif, close_dif = float(dif[i]), float(dif[ci])
-        seg_dif_min = float(np.min(dif[s : e + 1]))
-    else:
-        i = s + int(np.argmax(values[s : e + 1]))
-        ci = s + int(np.argmax(closes[s : e + 1]))
-        ext, ext_close = float(values[i]), float(closes[ci])
-        ext_dif, close_dif = float(dif[i]), float(dif[ci])
-        seg_dif_min = float(np.max(dif[s : e + 1]))
+    extreme = np.min if mode == "low" else np.max
+    locate = np.argmin if mode == "low" else np.argmax
+    ci = s + int(locate(closes[s : e + 1]))
     return {
-        "idx": i, "ci": ci, "ext": ext, "ext_close": ext_close,
-        "ext_dif": ext_dif, "close_dif": close_dif, "seg_dif_ext": seg_dif_min,
+        "idx": ci, "ci": ci, "ext": float(extreme(values[s : e + 1])), "ext_close": float(closes[ci]),
+        "ext_dif": float(dif[ci]), "close_dif": float(dif[ci]), "seg_dif_ext": float(extreme(dif[s : e + 1])),
     }
 
 
@@ -108,15 +99,11 @@ def _scan_side(df: pd.DataFrame, dif, bar, runs: list[dict], side: str) -> dict:
             break
         r = _extreme_in_seg(seg, values, closes, dif, mode)
         if side == "bottom":
-            price_new = (cur_ext["ext"] < r["ext"]) or (cur_ext["ext_close"] < r["ext_close"])
-            dif_ok = dif_ge(cur_ext["ext_dif"], r["ext_dif"]) or dif_ge(
-                cur_ext["close_dif"], r["close_dif"]
-            )
+            price_new = cur_ext["ext_close"] < r["ext_close"]
+            dif_ok = dif_ge(cur_ext["ext_dif"], r["ext_dif"])
         else:
-            price_new = (cur_ext["ext"] > r["ext"]) or (cur_ext["ext_close"] > r["ext_close"])
-            dif_ok = dif_ge(r["ext_dif"], cur_ext["ext_dif"]) or dif_ge(
-                r["close_dif"], cur_ext["close_dif"]
-            )
+            price_new = cur_ext["ext_close"] > r["ext_close"]
+            dif_ok = dif_ge(r["ext_dif"], cur_ext["ext_dif"])
         item = {
             "idx": r["idx"], "seg_start_idx": seg["start"], "seg_end_idx": seg["end"],
             "seg_start": str(dates[seg["start"]])[:10],
@@ -147,7 +134,7 @@ def _scan_side(df: pd.DataFrame, dif, bar, runs: list[dict], side: str) -> dict:
                 "status": "idle",
                 "label": (
                     f"未触发：等待{'跌破' if side == 'bottom' else '突破'}参照位 "
-                    f"{floor['ext_close']:.2f}（收盘）/ {floor['ext']:.2f}（{'低' if side == 'bottom' else '高'}点）"
+                    f"{floor['ext_close']:.2f}（收盘）"
                 ),
                 "floor": floor,
                 "floor_dif_ok": floor["dif_ok"],
@@ -225,7 +212,7 @@ def _scan_side(df: pd.DataFrame, dif, bar, runs: list[dict], side: str) -> dict:
         correction_line = float(np.max(closes[cur["start"] : end_idx + 1]))
 
     if not alive:
-        status, label = "invalid", "钝化消失（DIF 跌破失效线）"
+        status, label = "invalid", f"钝化消失（DIF {'跌破' if side == 'bottom' else '突破'}失效线）"
         rev_corrected = False
     elif golden:
         status, label = "100", "★结构 100%（金叉/死叉完成）"
@@ -264,7 +251,7 @@ def _scan_side(df: pd.DataFrame, dif, bar, runs: list[dict], side: str) -> dict:
         "turned": turned, "turn_date": str(dates[turn_idx])[:10] if turn_idx else None,
         "rev_corrected": bool(rev_corrected),
         "golden": golden, "golden_date": str(dates[golden_idx])[:10] if golden_idx else None,
-        "correction_line": correction_line, "end_idx": int(end_idx),
+        "correction_line": correction_line if status == "100" else None, "end_idx": int(end_idx),
         "level": _level_label(span_days, slow, survive_bars), "span_days": span_days,
         "deeper_refs": [
             {"date": r["ext_date"], "ext": r["ext"], "ext_close": r["ext_close"], "dif": r["ext_dif"]}
@@ -275,6 +262,15 @@ def _scan_side(df: pd.DataFrame, dif, bar, runs: list[dict], side: str) -> dict:
 
 
 # ---------------------------------------------------------------- 纠错 / 建议 / 结论
+def active_structure(struct: dict) -> bool:
+    return struct["status"] in ("70", "100") and not struct.get("corrected")
+
+
+def dunhua_nine(struct: dict, count: int) -> bool:
+    """同一根上的钝化和第 9 次计数，不含九转延续。"""
+    return struct["status"] == "dunhua" and count == 9
+
+
 def _is_corrected(side: str, struct: dict, closes) -> bool | None:
     """结构形成后：70% 由 DIF 反向转折纠错；100% 由收盘价创新低/新高纠错。
 
@@ -320,7 +316,7 @@ def _advice(bottom: dict, top: dict, channel: dict) -> str:
                 return "⚠ 70%已纠错：DIF 再次向上转折（仍处钝化，先买回/防双重顶）"
             return "趋势离场/空仓：顶部70%已纠错但破短期趋势（等翻红再进）"
         if trend_red:
-            return f"减仓观察：顶部70%，等死叉；收盘创新高 {_line(t_line)} 即纠错"
+            return "减仓观察：顶部70%，等死叉；死叉前 DIF 转回向上即纠错"
         return "减仓/离场：顶部70% + 趋势走弱"
 
     # ② 底部信号
@@ -336,8 +332,8 @@ def _advice(bottom: dict, top: dict, channel: dict) -> str:
                 return "⚠ 70%已纠错：DIF 再次向下转折（仍处钝化，暂减/等二次转折）"
             return "⚠ 70%已纠错：DIF 再次向下转折（仍处钝化，离场/等二次转折）"
         if trend_red:
-            return "买点观察：先买一半，等金叉补足（已过短期趋势）"
-        return f"⚠ 逆势试错：先买一半，等金叉（纠错线 {_line(b_line)}）"
+            return "底部结构70%：已过短期趋势，金叉前 DIF 转回向下即纠错"
+        return "⚠ 逆势试错：底部结构70%，金叉前 DIF 转回向下即纠错"
     if b_status == "dunhua":
         return "等待：底部钝化成立，等 DIF 转折"
     if b_status == "invalid":
@@ -378,9 +374,8 @@ def _verdict(bottom: dict, top: dict, channel: dict) -> str:
         if bottom.get("corrected"):
             return "⚠ 信号失效：底部结构 70% 已纠错（DIF 再次向下转折，仍处钝化）"
         if trend_red:
-            return "买入观察：底部结构 70%（先买一半，等金叉补足）· 已过短期趋势"
-        return (f"⚠ 逆势试错（仓位：{position}）：底部结构 70%（先买一半，等金叉），"
-                f"纠错线 {_line(bottom.get('correction_line'))}")
+            return "底部结构 70%（DIF 已转折，待金叉确认）· 已过短期趋势"
+        return f"⚠ 逆势试错（趋势基准：{position}）：底部结构 70%，金叉前按 DIF 反向纠错"
     if b == "dunhua":
         return "等待：底部钝化成立，等 DIF 转折"
     if b == "idle":
@@ -453,11 +448,16 @@ def analyze(df: pd.DataFrame, name: str = "", code: str = "") -> dict:
     if len(closes) >= 2:
         pct = round((closes[-1] / closes[-2] - 1) * 100, 2)
 
-    advice = _advice(bottom, top, channel)
-    verdict = _verdict(bottom, top, channel)
+    if dunhua_nine(top, td_top) or dunhua_nine(bottom, td_bottom):
+        side = "顶部" if td_top == 9 else "底部"
+        advice = f"{side}钝化加9：模拟信号，关注钝化是否消失"
+        verdict = f"{side}钝化与第9根同日出现，尚非结构确认，个股信号不决定总仓位"
+    else:
+        advice = _advice(bottom, top, channel)
+        verdict = _verdict(bottom, top, channel)
 
     # 双路径（趋势为王，结构修边）
-    structure_active = bottom["status"] in ("70", "100") and not bottom.get("corrected")
+    structure_active = active_structure(bottom)
     structure_path = ("结构✅" if structure_active
                       else ("结构⚠已纠错" if bottom["status"] in ("70", "100") else "结构—"))
     trend_path = "趋势✅" if trend_red else "趋势—"

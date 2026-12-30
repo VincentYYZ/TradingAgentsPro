@@ -11,13 +11,21 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
+from tradingagents import limit_up as limit_up_stats
+
 from .datasource import (
+    batch_klines,
     cached_kline,
     cut_asof,
     estimate_kline_count,
@@ -27,7 +35,8 @@ from .datasource import (
     to_tencent_symbol,
 )
 from .scan import build_universe, fwd_display, scan_universe, sector_summary, sim_display, simulate_rules
-from .sector_index import quick_sector_curves, sector_curve
+from .sector_index import OVERVIEW_RETURN_PERIODS, period_return, quick_group_curves, quick_sector_curves, sector_curve
+from . import em_industry, indicator_summary, plan, volume_pool, volume_streak
 from .sectors import SW_L1_LIST, load_sw_cache, sw_cache_meta
 from .xu_rules import analyze
 
@@ -70,6 +79,11 @@ def get_config() -> dict:
                 {"code": "sh000001", "name": "上证指数"},
                 {"code": "sz399001", "name": "深证成指"},
                 {"code": "sz399006", "name": "创业板指"},
+                {"code": "sh000300", "name": "沪深300"},
+                {"code": "sh000016", "name": "上证50"},
+                {"code": "sh000905", "name": "中证500"},
+                {"code": "sh000852", "name": "中证1000"},
+                {"code": "sh000688", "name": "科创50"},
             ],
         },
         "scan": {
@@ -186,6 +200,67 @@ def save_portfolio(tokens, merge: bool = True) -> dict:
     return {"tokens": codes}
 
 
+def _favorites_connection() -> sqlite3.Connection:
+    cache = _cache_dir()
+    cache.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(cache / "stock_favorites.sqlite3", timeout=10)
+    conn.execute("CREATE TABLE IF NOT EXISTS favorites (code TEXT PRIMARY KEY, name TEXT NOT NULL)")
+    return conn
+
+
+def _favorite_industries() -> dict[str, str]:
+    """用东财二级行业映射补充收藏分类；快照缺失时由前端归入未分类。"""
+    try:
+        snap = em_industry.load_snapshot(_cache_dir(), build_if_missing=False)
+        mapping = snap.get("all_industry") or {}
+        return {
+            str(code): str((meta or {}).get("industry") or "").strip()
+            for code, meta in mapping.items()
+            if isinstance(meta, dict) and str((meta or {}).get("industry") or "").strip()
+        }
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _favorite_rows(conn: sqlite3.Connection) -> dict:
+    rows = conn.execute("SELECT code, name FROM favorites ORDER BY rowid").fetchall()
+    industries = _favorite_industries()
+    items = []
+    for code, name in rows:
+        item = {"code": code, "name": name}
+        industry = industries.get(code)
+        if industry:
+            item["industry"] = industry
+        items.append(item)
+    return {"items": items}
+
+
+def stock_favorites() -> dict:
+    with closing(_favorites_connection()) as conn:
+        return _favorite_rows(conn)
+
+
+def add_stock_favorites(items: list[dict]) -> dict:
+    normalized = []
+    for item in items:
+        code = item["code"].strip()
+        name = item["name"].strip()
+        if not re.fullmatch(r"\d{6}", code) or not name:
+            raise ValueError("收藏需要六位股票代码和名称")
+        normalized.append((code, name))
+    with closing(_favorites_connection()) as conn, conn:
+        conn.executemany("INSERT OR IGNORE INTO favorites (code, name) VALUES (?, ?)", normalized)
+        return _favorite_rows(conn)
+
+
+def delete_stock_favorite(code: str) -> dict:
+    if not re.fullmatch(r"\d{6}", code):
+        raise ValueError("股票代码必须为六位数字")
+    with closing(_favorites_connection()) as conn, conn:
+        conn.execute("DELETE FROM favorites WHERE code = ?", (code,))
+        return _favorite_rows(conn)
+
+
 def _norm_asof(asof) -> str | None:
     """回测截止日校验：空 -> None；非法格式 -> ValueError。"""
     if asof is None:
@@ -279,7 +354,7 @@ def _index_payload(cfg: dict, cache: Path, item: dict, force: bool = False) -> d
 
 
 def market_snapshot(force: bool = False) -> dict:
-    """大盘：三指数结构状态 + 徐老师日报仓位 + 多空通道（仿交易师口径）。"""
+    """大盘：主要指数结构状态 + 徐老师日报仓位 + 多空通道（仿交易师口径）。"""
     cfg = get_config()
     cache = _cache_dir()
 
@@ -313,6 +388,76 @@ def sector_catalog(force: bool = False) -> dict:
     }
 
 
+def strategy_plan(positions: list[dict], *, days: int, sector_count: int, per_sector: int,
+                  cash_only: bool, stock_cap: float, sector_cap: float, ceiling: float,
+                  report_pct: float | None = None) -> dict:
+    """按最近收盘日联动上证、东财二级行业和个股。只读持仓，不写入清单。"""
+    if cash_only and positions:
+        raise ValueError("空仓推演不能同时填报持仓")
+    if len({p["code"] for p in positions}) != len(positions):
+        raise ValueError("同一股票请合并填报成本和仓位")
+    if round(sum(p["weight"] for p in positions), 6) > 100:
+        raise ValueError("总仓位不能超过 100%")
+    cache = _cache_dir()
+    data = get_config()["data"]
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    cutoff = now.replace(hour=15, minute=5, second=0, microsecond=0)
+    if now < cutoff:
+        cutoff -= timedelta(days=1)
+    # 不把收盘前写入的当日缓存当作最终日线。
+    hours = min(data["kline_cache_hours"], (now - cutoff).total_seconds() / 3600)
+    count = min(640, max(320, data["kline_count"]))
+    index = cached_kline("sh000001", "day", count, cache / "kline", cache_hours=hours, min_rows=121)
+    index = cut_asof(index, cutoff.date().isoformat())
+    if index is None or len(index) < max(120, days + 1):
+        raise RuntimeError("上证指数完整日线不足")
+    dates = index["date"].dt.strftime("%Y-%m-%d").tolist()
+    if any(p.get("entry") and p["entry"] > dates[-1] for p in positions):
+        raise ValueError(f"入场日不能晚于分析日 {dates[-1]}")
+    market = analyze(index, "上证指数", "000001")
+    strong = market["channel"]["short"]["state"] == "红"
+    snap = em_industry.load_snapshot(cache, build_if_missing=False)
+    warning = None
+    try:
+        curves = json.loads((cache / ROTATION_CACHE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        curves = {}
+    sectors = plan.rank_sectors(curves.get("series", {}), dates[-days - 1:], strong, sector_count)
+    if not sectors or not snap.get("universe"):
+        warning = "无可用同向行业或板块快照，暂不分配新增仓位"
+    elif (snap.get("date") or "") < dates[-1] or (curves.get("date") or "") < dates[-1]:
+        warning = "板块数据滞后，暂停新增"
+    if (cutoff.date() - index["date"].iat[-1].date()).days > 3:
+        warning = "指数行情已超过三天，暂停新增"
+
+    universe = {}
+    groups = em_industry.industry_groups(snap, top_n=per_sector)
+    for sector in sectors:
+        frame = groups.get(sector["industry"])
+        sector["count"] = 0 if frame is None else len(frame)
+        if frame is not None:
+            for row in frame.to_dict("records"):
+                universe[row["code"]] = {**row, "industry": sector["industry"], "selected": True}
+    metadata = snap.get("all_industry") or {}
+    for p in positions:
+        code = p["code"]
+        info = metadata.get(code, {})
+        universe.setdefault(code, {"name": info.get("name") or code, "industry": info.get("industry") or "",
+                                   "selected": False})
+    symbols = {code: to_tencent_symbol(code) for code in universe}
+    klines = batch_klines(list(symbols.values()), cache / "kline", "day", count, hours,
+                          data["fetch_workers"], min_rows=max(120, days + 1), qfq=True)
+    frames = {code: cut_asof(klines.get(sym), dates[-1]) for code, sym in symbols.items()}
+    return plan.build_plan(index, market, sectors, universe, frames, positions, days=days,
+                           cash_only=cash_only, stock_cap=stock_cap, sector_cap=sector_cap,
+                           ceiling=ceiling, report_pct=report_pct, warning=warning)
+
+
+def _scan_status(struct: dict) -> str:
+    """扫描表只展示有效信号，个股详情保留原始阶段与纠错标记。"""
+    return "corrected" if struct.get("corrected") else struct["status"]
+
+
 def sector_scan(industry: str, top_n: int = 40, asof: str | None = None, fwd_days: int = 0,
                 simulate: bool = False, force: bool = False) -> dict:
     """单行业结构扫描：成分股明细 + 统计 + 第一梯队（100%/70%）+ 第二梯队（钝化）。"""
@@ -331,7 +476,7 @@ def sector_scan(industry: str, top_n: int = 40, asof: str | None = None, fwd_day
             row = {
                 "code": r["code"], "name": r["name"], "close": r["close"], "pct": r["pct"],
                 "asof": r["asof"], "mktcap": r.get("mktcap"),
-                "bottom_status": b["status"], "bottom_label": b["label"], "top_status": t["status"],
+                "bottom_status": _scan_status(b), "bottom_label": b["label"], "top_status": _scan_status(t),
                 "structure_path": r["structure_path"], "trend_path": r["trend_path"],
                 "active_path": r["active_path"], "level": b.get("level"),
                 "fail_line": b.get("fail_line"), "correction_line": b.get("correction_line"),
@@ -449,6 +594,482 @@ def sectors_overview(top_n: int | None = None, force: bool = False) -> dict:
     return _memo(f"sectors_overview:{top_n}", _build, ttl=600.0, force=force)
 
 
+def em_industry_catalog(top_n: int = em_industry.DEFAULT_TOP_N) -> dict:
+    """东财二级行业列表（沪深主板可交易股票口径）。"""
+    snap = em_industry.load_snapshot(_cache_dir())
+    return em_industry.catalog(snap, top_n=top_n)
+
+
+def em_industry_stocks(industry: str, top_n: int = em_industry.DEFAULT_TOP_N) -> dict:
+    """某东财二级行业：沪深主板股票中的市值与成交量前 top_n。
+
+    榜单覆盖行业全部沪深主板股票（不仅限持仓），并标记是否在用户持仓中；
+    行业主板数量不足 top_n 时如实返回全部，由前端提示原因。
+    """
+    snap = em_industry.load_snapshot(_cache_dir())
+    res = em_industry.industry_stocks(snap, industry, top_n=top_n)
+    universe = {u["code"]: u for u in (snap.get("universe") or [])}
+    all_ind = snap.get("all_industry") or {}
+    portfolio_codes = set(saved_portfolio()["tokens"])
+
+    # 行业全部沪深主板股票（快照已排除 ST/停牌/科创/创业/北交所）。
+    candidates: dict[str, dict] = {}
+    for code, u in universe.items():
+        meta = all_ind.get(code) or {}
+        if (u.get("industry") or meta.get("industry")) != industry:
+            continue
+        market = u.get("market") or meta.get("market") or ""
+        if not em_industry.is_main_board_stock(code, market):
+            continue
+        candidates[code] = {
+            "code": code,
+            "name": u.get("name") or meta.get("name") or code,
+            "market": market,
+            "in_screen": False,
+            "held": code in portfolio_codes,
+            "mktcap": u.get("mktcap"), "volume": u.get("volume"),
+            "amount_wan": u.get("amount_wan"), "turnover": u.get("turnover"),
+            "price": u.get("price"), "pct": u.get("pct"),
+        }
+
+    # 持仓里可能存在快照未覆盖的主板风险警示/停牌股票，也纳入候选。
+    for code in portfolio_codes:
+        meta = all_ind.get(code) or {}
+        if meta.get("industry") != industry or not em_industry.is_main_board_stock(code, meta.get("market")):
+            continue
+        if code in candidates:
+            continue
+        u = universe.get(code)
+        candidates[code] = {
+            "code": code,
+            "name": (u or meta).get("name") or code,
+            "market": meta.get("market") or "",
+            "in_screen": False,
+            "held": True,
+        }
+        if u:
+            candidates[code].update({
+                "mktcap": u.get("mktcap"), "volume": u.get("volume"),
+                "amount_wan": u.get("amount_wan"), "turnover": u.get("turnover"),
+                "price": u.get("price"), "pct": u.get("pct"),
+            })
+
+    missing = [c["code"] for c in candidates.values() if "mktcap" not in c]
+    if missing:
+        try:
+            qmap = em_industry.fetch_quotes_full(missing)
+        except Exception:  # noqa: BLE001
+            qmap = {}
+        for c in candidates.values():
+            q = qmap.get(c["code"])
+            if q and "mktcap" not in c:
+                c.update({
+                    "mktcap": round(float(q.get("mktcap") or 0), 2),
+                    "volume": float(q.get("volume") or 0),
+                    "amount_wan": round(float(q.get("amount_wan") or 0), 2),
+                    "turnover": float(q.get("turnover") or 0),
+                    "price": float(q.get("price") or 0),
+                    "pct": float(q.get("pct") or 0),
+                })
+
+    candidate_list = list(candidates.values())
+    ranked_cap = sorted(candidate_list, key=lambda h: (-(h.get("mktcap") or 0), h["code"]))
+    for i, h in enumerate(ranked_cap, 1):
+        h["rank_cap"] = i
+    ranked_vol = sorted(candidate_list, key=lambda h: (-(h.get("volume") or 0), h["code"]))
+    for i, h in enumerate(ranked_vol, 1):
+        h["rank_vol"] = i
+
+    held_items = [h for h in ranked_cap if h.get("held")]
+    held_codes = {h["code"] for h in held_items}
+    screen_codes = {s["code"] for s in res.get("stocks") or []}
+    for s in res.get("stocks") or []:
+        s["held"] = s["code"] in held_codes
+    for h in candidate_list:
+        h["in_screen"] = h["code"] in screen_codes
+
+    res["holdings"] = held_items
+    res["holdings_count"] = len(held_items)
+    res["main_board_count"] = len(candidate_list)
+    cap_list = ranked_cap[:top_n]
+    vol_list = ranked_vol[:top_n]
+    # 涨停池与东财二级行业名称不一定相同，通过代码与已筛选持仓关联。
+    try:
+        limit_snapshot = limit_up_stats.get_day()
+    except Exception:  # noqa: BLE001
+        limit_snapshot = None
+    limit_items = []
+    if isinstance(limit_snapshot, dict) and isinstance(limit_snapshot.get("zt_pool"), list):
+        held_by_code = {h["code"]: h for h in held_items}
+        seen = set()
+        for stock in limit_snapshot["zt_pool"]:
+            code = stock.get("code") if isinstance(stock, dict) else None
+            if code not in held_by_code or code in seen:
+                continue
+            seen.add(code)
+            limit_items.append({
+                **held_by_code[code],
+                "limit_up": {key: stock.get(key) for key in
+                             ("price", "pct", "limit_days", "first_seal", "last_seal", "seal_fund", "break_times")},
+            })
+        res["limit_up"] = {"date": limit_snapshot.get("date"), "updated": limit_snapshot.get("updated"),
+                           "items": limit_items}
+    else:
+        res["limit_up"] = {"items": [], "error": "暂无或无法读取涨停统计缓存（交易日16:30更新）"}
+    streak = volume_streak.industry_volume_streak(held_items, _cache_dir(), snap)
+    res["volume_streak"] = streak
+    streak_items = streak["items"]
+    # 为展示的个股补充徐氏结构指标（与「我的持仓」指标汇总同口径）
+    cfg = get_config()
+    cache = _cache_dir()
+    need = {}
+    for h in cap_list + vol_list + limit_items + streak_items:
+        need.setdefault(h["code"], h.get("name") or h["code"])
+
+    def _ind(code: str, name: str):
+        try:
+            payload = _stock_payload(cfg, cache, code, name=name, min_bars=60)
+        except Exception:  # noqa: BLE001
+            payload = None
+        return code, indicator_summary.summarize(payload)
+
+    ind_map: dict = {}
+    if need:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(_ind, c, n) for c, n in need.items()]
+            for fu in as_completed(futs):
+                try:
+                    c, v = fu.result()
+                    ind_map[c] = v
+                except Exception:  # noqa: BLE001
+                    continue
+    for h in cap_list + vol_list + limit_items + streak_items:
+        h["indicator"] = ind_map.get(h["code"])
+
+    res["leaders"] = {
+        "cap": ranked_cap[0] if ranked_cap else None,
+        "volume": ranked_vol[0] if ranked_vol else None,
+        "cap_list": cap_list,
+        "volume_list": vol_list,
+    }
+    return res
+
+def volume_pool_catalog() -> dict:
+    """自选股池（前一交易日成交量前20/行业）概览。"""
+    return volume_pool.pool_catalog(_cache_dir())
+
+
+def volume_pool_industry(industry: str) -> dict:
+    """某行业的自选股池（前一交易日成交量前20，仅展示沪深主板持仓）。"""
+    res = volume_pool.pool_industry_stocks(industry, _cache_dir())
+    stocks = res.get("stocks") or []
+    if stocks:
+        held = set(saved_portfolio()["tokens"])
+        res["stocks"] = [s for s in stocks if s["code"] in held
+                         and em_industry.is_main_board_stock(s["code"], s.get("market"))]
+        res["count"] = len(res["stocks"])
+    return res
+
+
+def volume_pool_refresh(use_llm: bool = True) -> dict:
+    """手动触发自选股池维护。"""
+    pool = volume_pool.run_daily_job(_cache_dir(), use_llm=use_llm)
+    return {
+        "date": pool.get("date"), "updated": pool.get("updated"),
+        "count": pool.get("count"), "stock_count": pool.get("stock_count"),
+        "llm": pool.get("llm"), "status": pool.get("last_attempt_status"),
+    }
+
+
+PAGE_CACHE_TTL = 2 * 3600 + 600  # 2 小时定时刷新 + 10 分钟容错
+OVERVIEW_CACHE = "em_sectors_overview.json"
+ROTATION_CACHE = "sector_rotation_curves.json"
+REFRESH_STATUS = "page_refresh_status.json"
+
+
+def _build_overview_and_rotation(cfg: dict, cache: Path, top_n: int,
+                                 force_klines: bool = False) -> tuple[dict, dict]:
+    """一次合成计算同时产出「板块概览」与「板块轮动曲线」两份磁盘缓存。"""
+    snap = em_industry.load_snapshot(cache)
+    groups = em_industry.industry_groups(snap, top_n=top_n)
+    data = quick_group_curves(cfg, cache, groups, bars=260, force_klines=force_klines)
+    ranked = em_industry.ranked_industries(snap.get("universe") or [], top_n=em_industry.DEFAULT_TOP_N)
+    cap_df = pd.DataFrame(snap.get("universe") or [])
+    if not cap_df.empty:
+        cap_df["mktcap"] = cap_df["mktcap"].astype(float)
+        cap_by_ind = cap_df.groupby("industry")["mktcap"].sum().to_dict()
+    else:
+        cap_by_ind = {}
+    rows = []
+    series = {}
+    for ind in sorted(groups.keys()):
+        it = data.get(ind)
+        selected = len((ranked.get(ind) or {}).get("stocks") or [])
+        total_cap = round(float(cap_by_ind.get(ind, 0) or 0), 2)
+        if not it:
+            rows.append({"industry": ind, "error": "有效成分股不足（<5）",
+                         "members": len(groups[ind]), "selected": selected,
+                         "mktcap": total_cap})
+            continue
+        rows.append({
+            "industry": ind, "close": float(it["close"]) if it.get("close") is not None else None,
+            "pct5": float(it["pct5"]) if it.get("pct5") is not None else None,
+            "pct20": float(it["pct20"]) if it.get("pct20") is not None else None,
+            **{f"pct{days}": it.get(f"pct{days}") for days in OVERVIEW_RETURN_PERIODS},
+            "breadth": float(it["breadth"]) if it.get("breadth") is not None else None,
+            "members": it.get("members"),
+            "selected": selected, "mktcap": total_cap,
+            "bottom_status": it.get("bottom_status"), "bottom_label": it.get("bottom_label"),
+            "top_status": it.get("top_status"), "position": it.get("position"),
+            "trend_text": it.get("trend_text"), "td_text": it.get("td_text"),
+            "advice": it.get("advice"), "verdict": it.get("verdict"), "asof": it.get("asof"),
+        })
+        idx = it.get("index")
+        if idx is not None and len(idx):
+            series[ind] = {
+                "dates": [str(d)[:10] for d in idx["date"]],
+                "close": [float(c) for c in idx["close"]],
+            }
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    overview = {"count": len(rows), "rows": rows, "top_n": top_n,
+                "date": snap.get("date"), "updated": now}
+    rotation = {"date": snap.get("date"), "updated": now, "series": series}
+    cache.mkdir(parents=True, exist_ok=True)
+    try:
+        (cache / OVERVIEW_CACHE).write_text(json.dumps(overview, ensure_ascii=False), encoding="utf-8")
+        (cache / ROTATION_CACHE).write_text(json.dumps(rotation, ensure_ascii=False), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+    return overview, rotation
+
+
+def _disk_fresh(fp: Path, ttl: float = PAGE_CACHE_TTL) -> bool:
+    try:
+        return fp.exists() and (time.time() - fp.stat().st_mtime) <= ttl
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def em_sectors_overview(top_n: int | None = None, force: bool = False) -> dict:
+    """板块概览（东财二级行业）：优先读 2 小时定时刷新生成的磁盘缓存。"""
+    cfg = get_config()
+    cache = _cache_dir()
+    top_n = top_n or cfg["scan"]["quick_top_n"]
+    fp = cache / OVERVIEW_CACHE
+    if not force and _disk_fresh(fp):
+        try:
+            d = json.loads(fp.read_text(encoding="utf-8"))
+            if d.get("rows") and d.get("top_n") == top_n:
+                missing = [row for row in d["rows"] if not row.get("error") and
+                           any(f"pct{days}" not in row for days in OVERVIEW_RETURN_PERIODS)]
+                if not missing:
+                    return d
+                rotation = json.loads((cache / ROTATION_CACHE).read_text(encoding="utf-8"))
+                series = rotation.get("series") or {}
+                if (d.get("updated") and rotation.get("updated") == d.get("updated") and rotation.get("date") == d.get("date")
+                        and all(row.get("industry") in series for row in missing)):
+                    for row in missing:
+                        closes = series[row["industry"]].get("close") or []
+                        row.update({f"pct{days}": period_return(closes, days) for days in OVERVIEW_RETURN_PERIODS})
+                    return d
+        except Exception:  # noqa: BLE001
+            pass
+    overview, _ = _build_overview_and_rotation(cfg, cache, top_n)
+    return overview
+
+
+
+def em_sectors_live(top_n: int | None = None, force: bool = False) -> dict:
+    """东财二级行业实时涨幅：成分股（每行业市值前 top_n）实时涨跌幅等权平均。"""
+    cfg = get_config()
+    top_n = top_n or cfg["scan"]["quick_top_n"]
+
+    def _build():
+        cache = _cache_dir()
+        snap = em_industry.load_snapshot(cache, build_if_missing=False)
+        groups = em_industry.industry_groups(snap, top_n=top_n)
+        if not groups:
+            return {"date": snap.get("date"), "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "rows": [], "source": "无快照", "error": "暂无行业快照，无法计算实时涨幅"}
+        universe = {u["code"]: u for u in (snap.get("universe") or [])}
+        codes = sorted({code for group in groups.values() for code in group["code"]})
+        quotes = {}
+        source = "腾讯实时行情"
+        try:
+            quotes = fetch_quotes([to_tencent_symbol(code) for code in codes])
+        except Exception:  # noqa: BLE001
+            source = "行情快照兜底"
+        rows = []
+        for industry, group in sorted(groups.items()):
+            pcts = []
+            for code in group["code"]:
+                quote = quotes.get(to_tencent_symbol(code))
+                value = quote.get("pct") if isinstance(quote, dict) else None
+                if value is None:
+                    value = (universe.get(code) or {}).get("pct")
+                try:
+                    value = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if np.isfinite(value):
+                    pcts.append(value)
+            rows.append({
+                "industry": industry,
+                "pct": round(float(sum(pcts) / len(pcts)), 2) if pcts else None,
+                "count": len(pcts),
+            })
+        return {"date": snap.get("date"), "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "rows": rows, "source": source}
+
+    return _memo(f"em_sectors_live:{top_n}", _build, ttl=30.0, force=force)
+
+def _rotation_curves(cache: Path, force: bool = False) -> dict:
+    """东财二级行业等权指数收盘序列（磁盘缓存，由 2 小时定时任务刷新）。"""
+    fp = cache / ROTATION_CACHE
+    if not force and _disk_fresh(fp):
+        try:
+            d = json.loads(fp.read_text(encoding="utf-8"))
+            if d.get("series"):
+                return d
+        except Exception:  # noqa: BLE001
+            pass
+    cfg = get_config()
+    _, rotation = _build_overview_and_rotation(cfg, cache, cfg["scan"]["quick_top_n"])
+    return rotation
+
+
+def refresh_page_caches(force_klines: bool = False) -> dict:
+    """刷新页面数据缓存：东财二级快照 + 日K最后一根 + 板块概览/轮动 + 大盘快照。
+
+    由后端内置调度每 2 小时执行一次；结果写入 data_cache_xu/ 下的缓存文件。
+    """
+    cfg = get_config()
+    cache = _cache_dir()
+    t0 = time.time()
+    status: dict = {"started": time.strftime("%Y-%m-%d %H:%M:%S")}
+    try:
+        snap = em_industry.build_snapshot(cache)
+        status["snapshot"] = {"date": snap.get("date"), "count": snap.get("count")}
+        status["klines"] = em_industry.sync_klines_from_snapshot(cache, snap)
+        overview, rotation = _build_overview_and_rotation(
+            cfg, cache, cfg["scan"]["quick_top_n"], force_klines=force_klines)
+        status["overview"] = {"count": overview.get("count"), "date": overview.get("date")}
+        status["rotation"] = {"count": len(rotation.get("series") or {}), "date": rotation.get("date")}
+        for item in cfg["market"]["indices"]:
+            try:
+                cached_kline(item["code"], "day", cfg["data"]["kline_count"], cache / "kline",
+                             cache_hours=0, force=True)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            market_snapshot(force=True)
+        except Exception as e:  # noqa: BLE001
+            status["market_error"] = str(e)[:200]
+        status["status"] = "ok"
+    except Exception as e:  # noqa: BLE001
+        status["status"] = f"error: {str(e)[:300]}"
+        raise
+    finally:
+        status["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        status["elapsed"] = round(time.time() - t0, 1)
+        try:
+            (cache / REFRESH_STATUS).write_text(
+                json.dumps(status, ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+    return status
+
+
+def refresh_status() -> dict:
+    fp = _cache_dir() / REFRESH_STATUS
+    if not fp.exists():
+        return {"status": "never"}
+    try:
+        return json.loads(fp.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {"status": "unreadable"}
+
+
+def sector_rotation(days: int = 60, start: str | None = None, end: str | None = None,
+                    force: bool = False) -> dict:
+    """板块轮动：东财二级行业等权指数在所选时间段的累计/滚动涨跌与排名变化。"""
+    cache = _cache_dir()
+    curves = _rotation_curves(cache, force=force)
+    series = curves.get("series") or {}
+    if not series:
+        return {"error": "暂无板块曲线数据", "dates": [], "industries": []}
+
+    close_map = {}
+    for ind, it in series.items():
+        if len(it.get("dates") or []) == len(it.get("close") or []):
+            close_map[ind] = pd.Series(it["close"], index=pd.to_datetime(it["dates"]))
+    df = pd.DataFrame(close_map).sort_index()
+    if df.empty:
+        return {"error": "暂无板块曲线数据", "dates": [], "industries": []}
+
+    if end:
+        end_ts = pd.Timestamp(str(end))
+        df = df[df.index <= end_ts]
+    if start:
+        start_ts = pd.Timestamp(str(start))
+        df = df[df.index >= start_ts]
+    elif not start and days:
+        days = max(2, int(days))
+        df = df.tail(days + 1)
+    if len(df) < 2:
+        return {"error": "所选时间段内交易日不足", "dates": [], "industries": []}
+
+    cum = (df / df.iloc[0] - 1) * 100
+    daily = df.pct_change() * 100
+    roll5 = (df / df.shift(5) - 1) * 100
+
+    rank_cum = cum.rank(axis=1, ascending=False, method="min")
+    if len(rank_cum) > 1:
+        rank_cum.iloc[0] = rank_cum.iloc[1]
+    rank_roll = roll5.rank(axis=1, ascending=False, method="min")
+
+    # 行业总市值（沪深主板快照口径）
+    snap = em_industry.load_snapshot(cache)
+    cap_df = pd.DataFrame(snap.get("universe") or [])
+    if not cap_df.empty:
+        cap_df["mktcap"] = cap_df["mktcap"].astype(float)
+        cap_by = cap_df.groupby("industry")["mktcap"].sum().to_dict()
+        members_by = cap_df.groupby("industry")["code"].count().to_dict()
+    else:
+        cap_by, members_by = {}, {}
+
+    def _arr(s: pd.Series, digits: int = 2):
+        return [None if pd.isna(v) else round(float(v), digits) for v in s]
+
+    dates = [d.strftime("%Y-%m-%d") for d in df.index]
+    rows = []
+    for ind in df.columns:
+        period_ret = float(cum[ind].iloc[-1]) if pd.notna(cum[ind].iloc[-1]) else 0.0
+        ret5 = float(roll5[ind].iloc[-1]) if pd.notna(roll5[ind].iloc[-1]) else None
+        r_start = rank_cum[ind].iloc[0]
+        r_end = rank_cum[ind].iloc[-1]
+        rows.append({
+            "industry": ind,
+            "members": int(members_by.get(ind, 0) or 0),
+            "mktcap": round(float(cap_by.get(ind, 0) or 0), 2),
+            "period_return": round(period_ret, 2),
+            "return_5d": None if ret5 is None else round(ret5, 2),
+            "rank_start": None if pd.isna(r_start) else int(r_start),
+            "rank_end": None if pd.isna(r_end) else int(r_end),
+            "rank_change": None if pd.isna(r_start) or pd.isna(r_end) else int(r_start - r_end),
+            "cum": _arr(cum[ind]),
+            "daily": _arr(daily[ind]),
+            "rank_cum": [None if pd.isna(v) else int(v) for v in rank_cum[ind]],
+            "rank_5d": [None if pd.isna(v) else int(v) for v in rank_roll[ind]],
+        })
+    rows.sort(key=lambda r: -r["period_return"])
+    return {
+        "date": curves.get("date"), "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "start": dates[0], "end": dates[-1], "days": len(dates),
+        "dates": dates, "count": len(rows), "industries": rows,
+    }
+
+
 def quick_curves_payload(industries: list[str] | None = None, top_n: int = 40,
                          force: bool = False) -> dict:
     """各行业板块曲线对比（近 120 日归一）。"""
@@ -500,8 +1121,8 @@ def market_scan(industries: list[str] | None = None, top_n: int = 40, force: boo
                     "code": r["code"], "name": r["name"], "industry": ind,
                     "close": r["close"], "pct": r["pct"], "asof": r["asof"],
                     "mktcap": r.get("mktcap"),
-                    "bottom_status": b["status"], "bottom_label": b["label"],
-                    "top_status": r["top"]["status"], "level": b.get("level"),
+                    "bottom_status": _scan_status(b), "bottom_label": b["label"],
+                    "top_status": _scan_status(r["top"]), "level": b.get("level"),
                     "correction_line": b.get("correction_line"), "fail_line": b.get("fail_line"),
                     "td_text": r["td_text"], "trend_state": r["trend_state"],
                     "trend_text": r["trend_short"], "position": ch["position"],
@@ -537,6 +1158,37 @@ def market_scan(industries: list[str] | None = None, top_n: int = 40, force: boo
 
 
 # ---------------------------------------------------------------- 个股 / 持仓
+def stock_candles(code: str, period: str = "day") -> dict:
+    """个股图表使用不复权K线，与结构分析的前复权日线分开缓存。"""
+    periods = {"m1", "m5", "m15", "m30", "m60", "day", "week", "month"}
+    if not re.fullmatch(r"\d{6}", code) or period not in periods:
+        raise ValueError("股票代码或K线周期不正确")
+    code6 = code
+    if code6.startswith(("4", "8", "92")):
+        raise ValueError("当前K线数据源不支持北交所股票")
+    intraday = period.startswith("m") and period != "month"
+    df = cached_kline(
+        to_tencent_symbol(code6), period, 320, _cache_dir() / "kline",
+        cache_hours=0.05 if intraday else get_config()["data"]["kline_cache_hours"],
+        min_rows=100 if period == "day" else 1,
+    )
+    if df is None or df.empty:
+        raise ValueError("暂无该周期的K线数据")
+    df = df.sort_values("date").tail(320)
+    if df["date"].isna().any() or df["date"].duplicated().any():
+        raise ValueError("K线时间数据无效")
+    candles = []
+    for _, row in df.iterrows():
+        values = [float(row[k]) for k in ("open", "high", "low", "close", "volume")]
+        if not all(np.isfinite(values)) or min(values[:4]) <= 0 or values[4] < 0:
+            raise ValueError("K线价格或成交量数据无效")
+        candles.append({
+            "date": pd.Timestamp(row["date"]).strftime("%Y-%m-%d %H:%M" if intraday else "%Y-%m-%d"),
+            **dict(zip(("open", "high", "low", "close", "volume"), values)),
+        })
+    return {"code": code6, "period": period, "adjust": "none", "candles": candles}
+
+
 def _stock_payload(cfg: dict, cache: Path, code: str, name: str | None = None,
                    asof: str | None = None, fwd_days: int = 0, simulate: bool = False,
                    force: bool = False, min_bars: int = 60) -> dict | None:
@@ -546,7 +1198,7 @@ def _stock_payload(cfg: dict, cache: Path, code: str, name: str | None = None,
         count = estimate_kline_count(asof, count)
     sym = to_tencent_symbol(code)
     df = cached_kline(sym, "day", count, cache / "kline", cache_hours=hours, force=force,
-                      min_rows=(120 if asof else None))
+                      min_rows=(count if asof else None), qfq=True)
     if df is None or len(df) < min_bars:
         return None
     sub = cut_asof(df, asof) if asof else df
@@ -554,14 +1206,14 @@ def _stock_payload(cfg: dict, cache: Path, code: str, name: str | None = None,
         return None
     res = analyze(sub.reset_index(drop=True), name or code, code)
     payload = {
-        "code": code, "name": res["name"], "asof": res["asof"], "close": res["close"],
+        "code": code, "name": res["name"], "asof": res["asof"], "close": res["close"], "adjust": "qfq",
         "pct": res["pct"], "dif": res["dif"], "dea": res["dea"], "bar": res["bar"],
         "bar_color": res["bar_color"], "dif_sig2": res["dif_sig2"],
         "ma": res["ma"], "bull": res["bull"], "above20": res["above20"], "above60": res["above60"],
         "vol_ratio_5_20": res["vol_ratio_5_20"],
         "bottom": res["bottom"], "top": res["top"],
-        "bottom_status": res["bottom"]["status"], "bottom_label": res["bottom"]["label"],
-        "top_status": res["top"]["status"], "level": res["bottom"].get("level"),
+        "bottom_status": _scan_status(res["bottom"]), "bottom_label": res["bottom"]["label"],
+        "top_status": _scan_status(res["top"]), "level": res["bottom"].get("level"),
         "fail_line": res["bottom"].get("fail_line"), "fail_line2": res["bottom"].get("fail_line2"),
         "correction_line": res["bottom"].get("correction_line"),
         "td_bottom": res["td_bottom"], "td_top": res["td_top"], "td_text": res["td_text"],
@@ -648,7 +1300,7 @@ def portfolio_analysis(tokens, asof: str | None = None, fwd_days: int = 0,
 
     quotes: dict = {}
     try:
-        quotes = fetch_quotes([to_tencent_symbol(c) for c in codes]) if codes else {}
+        quotes = fetch_quotes([to_tencent_symbol(c) for c in codes]) if codes and not asof else {}
     except Exception:  # noqa: BLE001
         quotes = {}
 

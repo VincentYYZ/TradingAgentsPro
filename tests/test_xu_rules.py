@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from tradingagents.xu.indicators import dif_ge, duokong_channel, sig2, trunc_sig2
+from tradingagents.xu.scan import simulate_rules
 from tradingagents.xu.xu_rules import analyze
 
 
@@ -65,6 +66,30 @@ def test_untriggered_floor():
     assert b["status"] == "idle", b["label"]
     assert b["floor"] is not None
     assert b["floor"]["ext"] <= 82 * 1.01
+
+
+def test_wick_alone_does_not_trigger_structure():
+    closes = np.r_[np.full(60, 100.), np.linspace(100, 82, 28),
+                   np.linspace(82, 90, 14), np.linspace(90, 85, 12)]
+    for prices, side, column, wick in [(closes, "bottom", "low", 78), (200 - closes, "top", "high", 122)]:
+        df = _df(prices)
+        df.loc[len(df) - 1, column] = wick
+        assert analyze(df)[side]["status"] == "idle"
+
+
+def test_simulation_trades_dif_turn_once_before_cross():
+    closes = np.r_[np.full(60, 100.), np.linspace(100, 80, 30), np.linspace(80, 93, 16),
+                   np.linspace(93, 77, 26), np.linspace(77, 90, 22)]
+    for prices, side, target in [(closes, "bottom", 0.2), (200 - closes, "top", 0.5)]:
+        df = _df(prices)
+        turn = analyze(df.iloc[:135])[side]
+        assert turn["status"] == "70" and turn["correction_line"] is None
+        assert analyze(df.iloc[:137])[side]["status"] == "100"
+        sim = simulate_rules(df, 120, horizon=20)
+        assert len(sim["ops"]) == 1
+        op = sim["ops"][0]
+        assert op["signal_date"] == turn["turn_date"] == "2025-07-08"
+        assert op["date"] == "2025-07-09" and op["pos_after"] == target
 
 
 def test_no_structure_when_flat():
@@ -234,4 +259,3 @@ def test_70_percent_dif_reversal_correction():
     assert b["corrected"] is True
     assert "70% 已纠错" in res["verdict"]
     assert res["structure_path"] == "结构⚠已纠错"
-

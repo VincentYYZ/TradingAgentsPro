@@ -977,13 +977,20 @@ export interface XuSectorsOverviewResponse {
     count: number
     top_n?: number
     updated?: string
+    date?: string
     rows: Array<{
         industry: string
         close?: number
         pct5?: number | null
         pct20?: number | null
+        pct30?: number | null
+        pct60?: number | null
+        pct90?: number | null
+        pct120?: number | null
         breadth?: number | null
         members?: number
+        selected?: number
+        mktcap?: number
         bottom_status?: string
         bottom_label?: string
         top_status?: string
@@ -995,6 +1002,178 @@ export interface XuSectorsOverviewResponse {
         asof?: string
         error?: string
     }>
+}
+
+export interface XuSectorsLiveResponse {
+    date?: string
+    updated?: string
+    source?: string
+    rows: Array<{ industry: string; pct?: number | null; count?: number }>
+    error?: string
+}
+
+export interface XuEmIndustryStock {
+    code: string
+    name: string
+    mktcap: number
+    volume: number
+    amount_wan: number
+    turnover: number
+    price: number
+    pct: number
+    rank_cap: number
+    rank_vol: number
+    reason: string
+    held?: boolean
+}
+
+export interface XuStockIndicator {
+    asof?: string
+    close?: number
+    pct?: number
+    dif?: number
+    dea?: number
+    bar?: number
+    bar_color?: string
+    vol_ratio_5_20?: number
+    above20?: boolean
+    above60?: boolean
+    bull?: boolean
+    bottom_status?: string
+    bottom_label?: string
+    top_status?: string
+    level?: string | null
+    fail_line?: number | null
+    correction_line?: number | null
+    td_text?: string
+    trend_state?: string
+    trend_text?: string
+    position?: string
+    short_state?: string
+    long_state?: string
+    structure_path?: string
+    trend_path?: string
+    active_path?: string
+    advice?: string
+    verdict?: string
+}
+
+export interface XuEmIndustryHolding {
+    code: string
+    name: string
+    market: string
+    in_screen: boolean
+    held?: boolean
+    mktcap?: number
+    volume?: number
+    amount_wan?: number
+    turnover?: number
+    price?: number
+    pct?: number
+    rank_cap?: number
+    rank_vol?: number
+    reason?: string
+    indicator?: XuStockIndicator | null
+}
+
+export interface XuLimitUpHolding extends XuEmIndustryHolding {
+    limit_up: {
+        price?: number | null
+        pct?: number | null
+        limit_days?: number | null
+        first_seal?: string | null
+        last_seal?: string | null
+        seal_fund?: number | null
+        break_times?: number | null
+    }
+}
+
+export interface XuVolumeStreakHolding extends XuEmIndustryHolding {
+    daily_volume_ranks: { date: string; volume: number; rank: number; rank_max: number }[]
+}
+
+export interface XuEmIndustryStocksResponse {
+    industry: string
+    members?: number
+    count?: number
+    stocks: XuEmIndustryStock[]
+    holdings?: XuEmIndustryHolding[]
+    holdings_count?: number
+    main_board_count?: number
+    limit_up?: {
+        date?: string | null
+        updated?: string | null
+        items: XuLimitUpHolding[]
+        error?: string
+    }
+    volume_streak?: {
+        dates: string[]
+        items: XuVolumeStreakHolding[]
+        coverage: { date: string; available: number; missing: number }[]
+        warning?: string
+        error?: string
+    }
+    leaders?: {
+        cap?: XuEmIndustryStock | null
+        volume?: XuEmIndustryStock | null
+        cap_list?: XuEmIndustryHolding[]
+        volume_list?: XuEmIndustryHolding[]
+    }
+    date?: string
+    updated?: string
+    error?: string
+}
+
+export interface XuVolumePoolStock {
+    code: string
+    name: string
+    market: string
+    volume: number
+    rank_vol: number
+    rank_cap: number
+    mktcap: number
+    amount_wan: number
+    turnover: number
+    price: number
+    pct: number
+}
+
+export interface XuVolumePoolIndustryResponse {
+    industry: string
+    date?: string
+    updated?: string
+    members?: number
+    count?: number
+    stocks: XuVolumePoolStock[]
+    llm?: { ok?: boolean; model?: string; summary?: string; updated?: string; error?: string }
+    error?: string
+}
+
+export interface XuRotationIndustry {
+    industry: string
+    members: number
+    mktcap: number
+    period_return: number
+    return_5d?: number | null
+    rank_start?: number | null
+    rank_end?: number | null
+    rank_change?: number | null
+    cum: Array<number | null>
+    daily: Array<number | null>
+    rank_cum: Array<number | null>
+    rank_5d: Array<number | null>
+}
+
+export interface XuSectorRotationResponse {
+    date?: string
+    updated?: string
+    start?: string
+    end?: string
+    days?: number
+    count?: number
+    dates: string[]
+    industries: XuRotationIndustry[]
+    error?: string
 }
 
 export interface XuCurvesResponse {
@@ -1291,4 +1470,128 @@ export interface MacroValuationResponse {
     items: MacroValuationItem[]
     errors?: string[]
     hist?: MacroSparkPoint[] | null
+}
+
+
+// ── 每日涨停统计 ──────────────────────────────────────────────
+export interface LimitUpStock {
+    code: string
+    name: string
+    board: string
+    tradable: boolean
+    price: number
+    pct: number
+    amount?: number
+    float_cap?: number
+    turnover: number
+    limit_days?: number
+    first_seal?: string
+    last_seal?: string
+    seal_fund?: number
+    break_times?: number
+    industry: string
+    zt_stat?: string
+    limit_price?: number
+    amplitude?: number
+    speed?: number
+    pe?: number | string | null
+    board_amount?: number | null
+    dt_days?: number
+    open_times?: number
+    y_first_seal?: string
+    y_limit_days?: number
+}
+
+export interface LimitUpHistoryItem {
+    date: string
+    updated?: string
+    zt_count: number
+    zt_tradable_count: number
+    zb_count: number
+    dt_count: number
+    break_rate: number
+    max_height: number
+    promotion_rate: number
+    yzt_avg_pct: number
+}
+
+export interface LimitUpStats {
+    zt_count: number
+    zt_tradable_count: number
+    zb_count: number
+    dt_count: number
+    break_rate: number
+    max_height: number
+    ladder: Record<string, number>
+    ladder_detail: Record<string, string[]>
+    yzt_count: number
+    promoted_count: number
+    promotion_rate: number
+    yzt_avg_pct: number
+    yzt_up_count: number
+    industry_dist: Array<{ industry: string; count: number; seal_fund: number; stocks: string[] }>
+}
+
+export interface LimitUpOverviewResponse {
+    date: string
+    updated: string
+    source?: string
+    stats: LimitUpStats
+    zt_pool: LimitUpStock[]
+    zb_pool: LimitUpStock[]
+    dt_pool: LimitUpStock[]
+    yzt_pool: LimitUpStock[]
+    history: LimitUpHistoryItem[]
+    dates: string[]
+    error?: string
+}
+
+export interface LimitUpIndicatorsResponse {
+    date: string
+    updated: string
+    items: Record<string, XuStockIndicator | null>
+    missing: string[]
+}
+
+export interface LimitUpIndustrySummary {
+    industry: string
+    count: number
+    stocks: string[]
+}
+
+export interface LimitUpRangeDay {
+    date: string
+    updated?: string
+    zt_count: number
+    dt_count: number
+    zt_pool: LimitUpStock[]
+    dt_pool: LimitUpStock[]
+    zt_industries: LimitUpIndustrySummary[]
+    dt_industries: LimitUpIndustrySummary[]
+    max_height?: number
+}
+
+export interface LimitUpRangeResponse {
+    start: string
+    end: string
+    days: LimitUpRangeDay[]
+    dates: string[]
+    count: number
+    error?: string
+}
+
+
+export interface LimitUpKlineCandle {
+    date: string
+    open: number
+    high: number
+    low: number
+    close: number
+    volume: number
+}
+
+export interface LimitUpKlineResponse {
+    code: string
+    days: number
+    candles: LimitUpKlineCandle[]
 }

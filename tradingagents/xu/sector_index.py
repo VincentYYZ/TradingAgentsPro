@@ -21,11 +21,12 @@ from .xu_rules import analyze
 
 
 def _fetch_members(universe: pd.DataFrame, cfg: dict, cache_dir: Path, bars: int,
-                   progress_cb=None) -> dict[str, pd.DataFrame]:
+                   progress_cb=None, force: bool = False) -> dict[str, pd.DataFrame]:
     symbols = [to_tencent_symbol(c) for c in universe["code"]]
     hours = cfg.get("data", {}).get("kline_cache_hours", 6)
     workers = cfg.get("data", {}).get("fetch_workers", 10)
-    return batch_klines(symbols, Path(cache_dir) / "kline", "day", bars, hours, workers, progress_cb)
+    return batch_klines(symbols, Path(cache_dir) / "kline", "day", bars, hours, workers,
+                        progress_cb, force=force)
 
 
 def _compose_index(frames: dict[str, pd.DataFrame], bars: int):
@@ -64,6 +65,22 @@ def _normalize_frames(klines: dict, universe: pd.DataFrame, bars: int) -> dict[s
     return frames
 
 
+OVERVIEW_RETURN_PERIODS = (30, 60, 90, 120)
+
+
+def period_return(closes, days: int) -> float | None:
+    """按交易日计算区间涨跌幅，历史不足时不推测结果。"""
+    if len(closes) <= days:
+        return None
+    try:
+        last, previous = float(closes[-1]), float(closes[-days - 1])
+        if not np.isfinite(last) or not np.isfinite(previous) or previous <= 0:
+            return None
+        return round((last / previous - 1) * 100, 2)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
 def _payload_from_analysis(res: dict, idx: pd.DataFrame, close_df: pd.DataFrame,
                            industry: str, bars: int) -> dict:
     """把板块指数分析结果整理成前端 payload（板块自身数据）。"""
@@ -78,6 +95,7 @@ def _payload_from_analysis(res: dict, idx: pd.DataFrame, close_df: pd.DataFrame,
         "breadth": breadth,
         "pct5": round((idx["close"].iloc[-1] / idx["close"].iloc[-6] - 1) * 100, 2) if len(idx) >= 6 else None,
         "pct20": round((idx["close"].iloc[-1] / idx["close"].iloc[-21] - 1) * 100, 2) if len(idx) >= 21 else None,
+        **{f"pct{days}": period_return(idx["close"].to_numpy(), days) for days in OVERVIEW_RETURN_PERIODS},
         "verdict": res.get("verdict"),
         "bottom_status": res.get("bottom", {}).get("status"),
         "bottom_label": res.get("bottom", {}).get("label"),
@@ -124,6 +142,41 @@ def sector_curve(cfg: dict, cache_dir: Path, industry: str, bars: int = 260,
     idx["ma60"] = idx["close"].rolling(60).mean()
     res["index"] = idx
     return res
+
+
+def quick_group_curves(cfg: dict, cache_dir: Path, groups: dict[str, pd.DataFrame],
+                       bars: int = 260, asof: str | None = None,
+                       progress_cb=None, force_klines: bool = False) -> dict:
+    """按显式成分分组批量合成等权板块指数（供东财二级行业概览使用）。
+
+    groups: {industry: DataFrame(code, name, mktcap)}
+    """
+    cache_dir = Path(cache_dir)
+    fetch_bars = estimate_kline_count(asof, bars, cap=1000) if asof else bars
+    out = {}
+    for i, (ind, universe) in enumerate(groups.items()):
+        if progress_cb:
+            progress_cb(i, len(groups), ind)
+        if universe is None or universe.empty:
+            continue
+        try:
+            klines = _fetch_members(universe, cfg, cache_dir, fetch_bars, force=force_klines)
+            if asof:
+                klines = {k: (cut_asof(v, asof) if v is not None else None) for k, v in klines.items()}
+            frames = _normalize_frames(klines, universe, fetch_bars)
+            if len(frames) < 5:
+                continue
+            idx, close_df = _compose_index(frames, fetch_bars)
+            res = analyze(idx, ind)
+            res["members"] = len(frames)
+            item = _payload_from_analysis(res, idx, close_df, ind, fetch_bars)
+            item["index"] = idx
+            out[ind] = item
+        except Exception:  # noqa: BLE001
+            continue
+    if progress_cb:
+        progress_cb(len(groups), len(groups), "完成")
+    return out
 
 
 def quick_sector_curves(cfg: dict, cache_dir: Path, industries: list[str],

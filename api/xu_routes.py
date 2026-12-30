@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from datetime import date
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
@@ -29,6 +30,45 @@ class XuPortfolioSaveRequest(BaseModel):
     merge: bool = True
 
 
+class XuHolding(BaseModel):
+    code: str = Field(pattern=r"^(?:00|30|60|68)[0-9]{4}$")
+    weight: float = Field(gt=0, le=100, allow_inf_nan=False)
+    cost: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+    entry: date | None = None
+
+
+class XuPlanRequest(BaseModel):
+    positions: list[XuHolding] = Field(default_factory=list, max_length=100)
+    cash_only: bool = False
+    days: int = Field(default=20, ge=10, le=120)
+    sector_count: int = Field(default=3, ge=1, le=6)
+    per_sector: int = Field(default=10, ge=1, le=30)
+    ceiling: float = Field(default=100, ge=0, le=100)
+    report_pct: float | None = Field(default=None, ge=0, le=100)
+    stock_cap: float = Field(default=10, gt=0, le=100)
+    sector_cap: float = Field(default=25, gt=0, le=100)
+
+
+@router.post("/plan")
+def xu_strategy_plan(req: XuPlanRequest) -> dict:
+    """收盘后日线联动推演；持仓只用于本次请求。"""
+    try:
+        return xu.strategy_plan(**req.model_dump(mode="json"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+class XuStockFavorite(BaseModel):
+    code: str
+    name: str
+
+
+class XuStockFavoritesRequest(BaseModel):
+    items: list[XuStockFavorite] = Field(default_factory=list)
+
+
 def _parse_industries(industries: Optional[str]) -> Optional[list[str]]:
     if not industries:
         return None
@@ -49,6 +89,82 @@ def xu_market(force: bool = False) -> dict:
 def xu_sectors(force: bool = False) -> dict:
     """申万 31 个一级行业列表 + 缓存状态。"""
     return xu.sector_catalog(force=force)
+
+
+@router.get("/sector-rotation")
+def xu_sector_rotation(days: int = 60, start: Optional[str] = None, end: Optional[str] = None,
+                       force: bool = False) -> dict:
+    """板块轮动：所选时间段内东财二级行业的累计涨跌、每日涨跌与排名变化。"""
+    try:
+        return xu.sector_rotation(days=days, start=start, end=end, force=force)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"板块轮动数据失败：{e}") from e
+
+
+@router.get("/refresh-status")
+def xu_refresh_status() -> dict:
+    """页面数据定时刷新状态（每 2 小时自动刷新缓存）。"""
+    return xu.refresh_status()
+
+
+@router.post("/refresh-caches")
+def xu_refresh_caches() -> dict:
+    """手动立即刷新页面数据缓存（默认每 2 小时自动执行）。"""
+    try:
+        return xu.refresh_page_caches()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"缓存刷新失败：{e}") from e
+
+
+@router.get("/volume-pool")
+def xu_volume_pool() -> dict:
+    """自选股池（前一交易日成交量前20/行业）概览 + 本地模型维护说明。"""
+    return xu.volume_pool_catalog()
+
+
+@router.post("/volume-pool/refresh")
+def xu_volume_pool_refresh(use_llm: bool = True) -> dict:
+    """手动触发自选股池维护（默认每天 06:00 自动执行）。"""
+    try:
+        return xu.volume_pool_refresh(use_llm=use_llm)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"自选股池更新失败：{e}") from e
+
+
+@router.get("/volume-pool/{industry}")
+def xu_volume_pool_industry(industry: str) -> dict:
+    """某行业的自选股池（前一交易日成交量前20）。"""
+    return xu.volume_pool_industry(industry)
+
+
+@router.get("/em-industries")
+def xu_em_industries(top_n: int = 20) -> dict:
+    """东财二级行业列表（沪深主板可交易股票口径，含成分数与精选股票数）。"""
+    return xu.em_industry_catalog(top_n=top_n)
+
+
+@router.get("/em-industry/{industry}/stocks")
+def xu_em_industry_stocks(industry: str, top_n: int = 20) -> dict:
+    """某东财二级行业的精选股票（市值前 top_n ∪ 成交量前 top_n）。"""
+    return xu.em_industry_stocks(industry, top_n=top_n)
+
+
+@router.get("/em-sectors-overview")
+def xu_em_sectors_overview(top_n: int = 40, force: bool = False) -> dict:
+    """板块概览（东财二级行业）：等权合成指数 + 徐氏结构状态。"""
+    try:
+        return xu.em_sectors_overview(top_n=top_n, force=force)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"二级行业概览失败：{e}") from e
+
+
+@router.get("/em-sectors-live")
+def xu_em_sectors_live(top_n: int = 40, force: bool = False) -> dict:
+    """东财二级行业实时涨幅（成分股实时涨跌幅等权平均）。"""
+    try:
+        return xu.em_sectors_live(top_n=top_n, force=force)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"实时板块涨幅读取失败：{e}") from e
 
 
 @router.get("/sector/{industry}")
@@ -91,6 +207,38 @@ def xu_stock(code: str, force: bool = False) -> dict:
         return xu.stock_analysis(code, force=force)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=404, detail=f"个股分析失败：{e}") from e
+
+
+@router.get("/stock/{code}/candles")
+def xu_stock_candles(code: str, period: str = "day") -> dict:
+    """个股不复权日/周/月及分钟K线。"""
+    try:
+        return xu.stock_candles(code, period)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"K线获取失败：{e}") from e
+
+
+@router.get("/stock-favorites")
+def xu_stock_favorites() -> dict:
+    return xu.stock_favorites()
+
+
+@router.post("/stock-favorites")
+def xu_add_stock_favorites(req: XuStockFavoritesRequest) -> dict:
+    try:
+        return xu.add_stock_favorites([{"code": item.code, "name": item.name} for item in req.items])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.delete("/stock-favorites/{code}")
+def xu_delete_stock_favorite(code: str) -> dict:
+    try:
+        return xu.delete_stock_favorite(code)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.get("/scan")

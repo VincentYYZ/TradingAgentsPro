@@ -10,6 +10,7 @@ import Portfolio from './pages/Portfolio'
 import TrackingBoard from './pages/TrackingBoard'
 import Xu from './pages/Xu'
 import Macro from './pages/Macro'
+import LimitUp from './pages/LimitUp'
 import Forecast from './pages/Forecast'
 import Login from './pages/Login'
 import Feedback from './pages/Feedback'
@@ -62,6 +63,7 @@ function App() {
                   <Route path="/forecast" element={<Forecast />} />
                   <Route path="/tracking-board" element={<TrackingBoard />} />
                   <Route path="/xu" element={<Xu />} />
+                  <Route path="/limit-up" element={<LimitUp />} />
                   <Route path="/analysis" element={<Analysis />} />
                   <Route path="/reports" element={<Reports />} />
                   <Route path="/portfolio" element={<Portfolio />} />

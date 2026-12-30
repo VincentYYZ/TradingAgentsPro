@@ -14,9 +14,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .datasource import batch_klines, cut_asof, fetch_stock_list, to_tencent_symbol
+from .datasource import batch_klines, cut_asof, estimate_kline_count, fetch_stock_list, to_tencent_symbol
 from .sectors import load_sw_cache
-from .xu_rules import analyze, summarize_row
+from .xu_rules import active_structure, analyze, dunhua_nine, summarize_row
 
 STATUS_ORDER = {"100": 0, "70": 1, "dunhua": 2, "invalid": 3, "idle": 4, "none": 5}
 STATUS_TEXT = {"100": "100%", "70": "70%", "dunhua": "钝化", "invalid": "失效", "idle": "未触发", "none": "—"}
@@ -66,12 +66,11 @@ def scan_universe(universe: pd.DataFrame, cfg: dict, cache_dir: Path,
     workers = data_cfg.get("fetch_workers", 10)
     min_bars = cfg.get("scan", {}).get("min_kline_bars", 120)
     if asof:
-        from .datasource import estimate_kline_count
         count = estimate_kline_count(asof, count)
 
     symbols = [to_tencent_symbol(c) for c in universe["code"]]
     klines = batch_klines(symbols, Path(cache_dir) / "kline", "day", count, hours, workers,
-                          progress_cb, min_rows=min_bars)
+                          progress_cb, min_rows=count if asof else min_bars, qfq=True)
 
     results = []
     for _, row in universe.iterrows():
@@ -224,34 +223,52 @@ def simulate_rules(df: pd.DataFrame, start_idx: int, horizon: int = 60) -> dict 
     strategy = _SimAccount(weight, 1 - weight, weight / start_close)
     trend = _SimAccount(weight, 1 - weight, weight / start_close)
     holding = _SimAccount(1.0, 0.0, 1 / start_close)
-    previous_weight, previous_bottom, previous_pa9 = weight, False, False
-    trial = trimmed = False
+    previous_weight = weight
+    previous_bottom = previous_top = False
+    overlay = None
 
     def targets(r: dict) -> tuple[float, float, str]:
-        nonlocal previous_weight, previous_bottom, previous_pa9, trial, trimmed
+        nonlocal previous_weight, previous_bottom, previous_top, overlay
         ch, bottom, top = r["channel"], r["bottom"], r["top"]
         baseline = float(ch["position_pct"])
-        bottom_ok = bottom["status"] == "100" and not bottom.get("corrected")
-        top_ok = top["status"] == "100" and not top.get("corrected")
-        pa9 = top["status"] == "dunhua" and r.get("td_top", 0) >= 9
-        new_bottom = bottom_ok and not previous_bottom
-        if baseline != previous_weight or top.get("corrected") or new_bottom:
-            trimmed = False
-        if pa9 and not previous_pa9:
-            trimmed = True
-        trial = bottom_ok and not top_ok and not trimmed and ch["short"]["state"] == "绿" and (trial or new_bottom)
+        bottom_ok, top_ok = active_structure(bottom), active_structure(top)
+        new_bottom = (bottom_ok and not previous_bottom) or dunhua_nine(bottom, r.get("td_bottom", 0))
+        new_top = (top_ok and not previous_top) or dunhua_nine(top, r.get("td_top", 0))
+        # 截止日可能同时保留上一波的反向结构，按较新的事件初始化。
+        if new_bottom and new_top:
+            def event_date(s: dict) -> str:
+                return s.get("golden_date") or s.get("turn_date") or r.get("asof", "")
+            new_top = event_date(top) >= event_date(bottom)
+            new_bottom = not new_top
+
         reason = "趋势基准仓位变化"
-        if top_ok:
-            target, reason = baseline * 0.5, "顶部结构100%：基准仓位减半"
-        elif trimmed:
-            target, reason = baseline * 0.5, "顶部钝化加9：基准仓位减半"
-        elif trial:
-            target, reason = min(1.0, baseline + SIM_TRIAL_WEIGHT), "底部结构100%：短线未过趋势，额外试仓20个百分点"
-        else:
-            target = baseline
-            if bottom.get("corrected") or top.get("corrected"):
-                reason = "结构纠错：回到趋势基准"
-        previous_weight, previous_bottom, previous_pa9 = baseline, bottom_ok, pa9
+        if overlay:
+            side = r[overlay]
+            if not active_structure(side) and side["status"] != "dunhua":
+                overlay = None
+                reason = "结构纠错或钝化消失：回到趋势基准"
+            elif side["status"] == "dunhua" and (
+                baseline != previous_weight or (previous_top if overlay == "top" else previous_bottom)
+            ):
+                # 结构退回普通钝化，不得沿用旧的结构信号。
+                overlay = None
+                reason = "趋势变化或结构退回钝化：回到趋势基准"
+        if new_top:
+            overlay = "top"
+        elif new_bottom:
+            overlay = "bottom"
+        if overlay == "bottom" and ch["short"]["state"] != "绿":
+            overlay = None
+        target = baseline
+        if overlay:
+            status = r[overlay]["status"]
+            signal_name = "钝化加9" if status == "dunhua" else f"结构{status}%"
+            if overlay == "top":
+                target, reason = baseline * 0.5, f"顶部{signal_name}：基准仓位减半"
+            else:
+                target = min(1.0, baseline + SIM_TRIAL_WEIGHT)
+                reason = f"底部{signal_name}：短线未过趋势，额外试仓20个百分点"
+        previous_weight, previous_bottom, previous_top = baseline, bottom_ok, top_ok
         return baseline, target, reason
 
     baseline, target, reason = targets(base)
@@ -326,7 +343,7 @@ def sector_summary(results: list[dict]) -> pd.DataFrame:
         return pd.DataFrame()
     df = pd.DataFrame([{
         "industry": r.get("industry", ""),
-        "status": r["bottom"]["status"],
+        "status": "invalid" if r["bottom"].get("corrected") else r["bottom"]["status"],
         "verdict": r["verdict"],
         "pct": r["pct"],
         "name": r["name"],
