@@ -40,6 +40,10 @@ curl -s http://127.0.0.1:8002/healthz
   `tradingagents/dataflows/providers/xu_direct_provider.py`（已注册进 provider registry）、`api/xu_routes.py`（`/v1/xu/*`）、
   前端页面 `frontend/src/pages/Xu.tsx`（路由 `/xu`，侧边栏「徐老师选股」）。
 - 缓存/数据：`data_cache_xu/`（kline、stock_list.csv、sw_industry.json、portfolio.json、digest_stats.json）。
+- 个股收藏：仓库根目录 `xu_stock_favorites.json` 可提交至 Git；首次使用合并本机旧的
+  `data_cache_xu/stock_favorites.sqlite3`，旧库保留，之后以 JSON 为准。收藏变更不会自动
+  commit/push，跨机器需手动提交、推送和拉取；同步时注意仓库可见性及 Git 冲突。
+  可用 `XU_STOCK_FAVORITES_FILE` 指定其他文件，使用 `XU_CACHE_DIR` 隔离旧库和迁移标记。
 - 徐老师日报目录：`XU_REPORT_DIR`（默认自动探测 `../徐老师/日报` 或 `../股票投资/徐老师/日报`）。
 - 持仓日报：前端「生成持仓日报」按钮 / `POST /v1/xu/digest` / CLI `python -m tradingagents.xu.digest [日期|backfill 起始日]`，
   写入 `reports` 表（symbol=持仓日报，同日幂等更新）。

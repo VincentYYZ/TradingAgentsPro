@@ -261,5 +261,7 @@ uv.lock.cp313
 
 # Local runtime caches, model weights and personal portfolio data
 data_cache_*/
+/.xu_stock_favorites.json.lock
+/.xu_stock_favorites.json.*.tmp
 /model/*/
 reports/

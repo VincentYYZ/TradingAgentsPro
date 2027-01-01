@@ -11,11 +11,9 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -39,7 +37,7 @@ from .datasource import (
 )
 from .scan import build_universe, fwd_display, scan_universe, sector_summary, sim_display, simulate_rules
 from .sector_index import OVERVIEW_RETURN_PERIODS, period_return, quick_group_curves, quick_sector_curves, sector_curve
-from . import em_industry, fundamentals, indicator_summary, periods, plan, volume_pool, volume_streak
+from . import em_industry, favorites, fundamentals, indicator_summary, periods, plan, volume_pool, volume_streak
 from .sectors import SW_L1_LIST, load_sw_cache, sw_cache_meta
 from .market import compare_report, latest_report as read_latest_report
 from .replay import replay
@@ -290,12 +288,9 @@ def save_portfolio(tokens, merge: bool = True) -> dict:
     return {"tokens": codes}
 
 
-def _favorites_connection() -> sqlite3.Connection:
-    cache = _cache_dir()
-    cache.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(cache / "stock_favorites.sqlite3", timeout=10)
-    conn.execute("CREATE TABLE IF NOT EXISTS favorites (code TEXT PRIMARY KEY, name TEXT NOT NULL)")
-    return conn
+def _favorites_file() -> Path:
+    env = os.getenv("XU_STOCK_FAVORITES_FILE", "").strip()
+    return Path(env).expanduser() if env else _repo_root() / "xu_stock_favorites.json"
 
 
 def _favorite_industries() -> dict[str, str]:
@@ -312,11 +307,11 @@ def _favorite_industries() -> dict[str, str]:
         return {}
 
 
-def _favorite_rows(conn: sqlite3.Connection) -> dict:
-    rows = conn.execute("SELECT code, name FROM favorites ORDER BY rowid").fetchall()
+def _favorite_rows(rows: list[dict[str, str]]) -> dict:
     industries = _favorite_industries()
     items = []
-    for code, name in rows:
+    for row in rows:
+        code, name = row["code"], row["name"]
         item = {"code": code, "name": name}
         industry = industries.get(code)
         if industry:
@@ -326,15 +321,13 @@ def _favorite_rows(conn: sqlite3.Connection) -> dict:
 
 
 def stock_favorites() -> dict:
-    with closing(_favorites_connection()) as conn:
-        return _favorite_rows(conn)
+    return _favorite_rows(favorites.load(_favorites_file(), _cache_dir()))
 
 
 def stock_favorite_indicators(force: bool = False) -> dict:
     """收藏清单、收盘指标摘要和独立的盘中报价（只读）。"""
-    with closing(_favorites_connection()) as conn:
-        favorites = _favorite_rows(conn)["items"]
-    symbols = {item["code"]: to_tencent_symbol(item["code"]) for item in favorites}
+    favorite_items = stock_favorites()["items"]
+    symbols = {item["code"]: to_tencent_symbol(item["code"]) for item in favorite_items}
     codes_key = ",".join(symbols)
     key = f"favorite_indicators:{close_cutoff().date()}:{codes_key}"
 
@@ -359,9 +352,9 @@ def stock_favorite_indicators(force: bool = False) -> dict:
             }
 
         items: dict[str, dict] = {}
-        if favorites:
+        if favorite_items:
             with ThreadPoolExecutor(max_workers=8) as ex:
-                futs = [ex.submit(_one, item["code"], item["name"]) for item in favorites]
+                futs = [ex.submit(_one, item["code"], item["name"]) for item in favorite_items]
                 for fu in as_completed(futs):
                     try:
                         code, value = fu.result()
@@ -394,7 +387,7 @@ def stock_favorite_indicators(force: bool = False) -> dict:
 
     indicators = _memo(key, _build_indicators, ttl=60.0, force=force)
     live = _memo(f"favorite_quotes:{codes_key}", _build_quotes, ttl=10.0, force=force)
-    return {"favorites": favorites, "count": len(favorites), "items": indicators["items"],
+    return {"favorites": favorite_items, "count": len(favorite_items), "items": indicators["items"],
             "quotes": live["quotes"], "quote_source": "腾讯行情",
             "updated": max(indicators["updated"], live["updated"])}
 
@@ -406,18 +399,14 @@ def add_stock_favorites(items: list[dict]) -> dict:
         name = item["name"].strip()
         if not re.fullmatch(r"\d{6}", code) or not name:
             raise ValueError("收藏需要六位股票代码和名称")
-        normalized.append((code, name))
-    with closing(_favorites_connection()) as conn, conn:
-        conn.executemany("INSERT OR IGNORE INTO favorites (code, name) VALUES (?, ?)", normalized)
-        return _favorite_rows(conn)
+        normalized.append({"code": code, "name": name})
+    return _favorite_rows(favorites.add(_favorites_file(), _cache_dir(), normalized))
 
 
 def delete_stock_favorite(code: str) -> dict:
     if not re.fullmatch(r"\d{6}", code):
         raise ValueError("股票代码必须为六位数字")
-    with closing(_favorites_connection()) as conn, conn:
-        conn.execute("DELETE FROM favorites WHERE code = ?", (code,))
-        return _favorite_rows(conn)
+    return _favorite_rows(favorites.delete(_favorites_file(), _cache_dir(), code))
 
 
 STOCK_NOTES_NAME = "stock_notes.json"
