@@ -47,6 +47,7 @@ from api.xu_routes import router as xu_router
 from api.macro_routes import router as macro_router
 from api.limit_up_routes import router as limit_up_router
 from api.forecast_routes import router as forecast_router
+from api.factor_service import ensure_factor_service
 
 def _get_real_ip(request: Request) -> Optional[str]:
     """Extract real client IP, preferring Cloudflare/proxy headers."""
@@ -449,6 +450,7 @@ async def lifespan(app: FastAPI):
     # Pre-load stock + ETF name map
     await asyncio.to_thread(_load_cn_stock_map)
     _log("Stock map pre-loaded on startup.")
+    factor_start_task = asyncio.create_task(asyncio.to_thread(ensure_factor_service))
     xu_pool_task = asyncio.create_task(_xu_volume_pool_loop())
     _log("Xu volume pool scheduler started (08:00-20:00 every 10 minutes).")
     xu_refresh_task = asyncio.create_task(_xu_page_refresh_loop())
@@ -464,6 +466,7 @@ async def lifespan(app: FastAPI):
         xu_refresh_task.cancel()
         limit_up_task.cancel()
         limit_up_warmup_task.cancel()
+        factor_start_task.cancel()
     except Exception:  # noqa: BLE001
         pass
     _executor.shutdown(wait=True)
