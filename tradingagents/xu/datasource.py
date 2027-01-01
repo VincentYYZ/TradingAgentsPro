@@ -13,12 +13,26 @@ from __future__ import annotations
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+CN_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def close_cutoff(now: datetime | None = None) -> datetime:
+    now = now or datetime.now(CN_TZ)
+    cutoff = now.replace(hour=15, minute=5, second=0, microsecond=0)
+    return cutoff if now >= cutoff else cutoff - timedelta(days=1)
+
+
+def completed_days(df: pd.DataFrame, now: datetime | None = None) -> pd.DataFrame:
+    """仅供技术指标使用；实时行情、图表继续保留当日预览。"""
+    return cut_asof(df, close_cutoff(now).date().isoformat())
 
 # 网络策略：直连优先、系统代理兜底（部分财经站点直连与代理表现不同）
 _DIRECT = requests.Session()
@@ -42,12 +56,12 @@ def _get(url: str, enc: str = "utf-8", retries: int = 4, timeout: int = 15) -> s
 
 
 # ---------------------------------------------------------------- 实时行情
-def fetch_quotes(symbols: list[str]) -> dict:
+def fetch_quotes(symbols: list[str], *, retries: int = 4, timeout: int = 15) -> dict:
     """腾讯实时行情。symbols 形如 ['sh000001','sz002594']。返回 {symbol: {name, price, pct, ...}}"""
     out = {}
     for i in range(0, len(symbols), 40):
         part = symbols[i : i + 40]
-        txt = _get("https://qt.gtimg.cn/q=" + ",".join(part), enc="gbk")
+        txt = _get("https://qt.gtimg.cn/q=" + ",".join(part), enc="gbk", retries=retries, timeout=timeout)
         for line in txt.strip().split(";"):
             if "=" not in line:
                 continue
@@ -57,11 +71,20 @@ def fetch_quotes(symbols: list[str]) -> dict:
             f = line.split('="')[1].rstrip('"').split("~")
             if len(f) < 45:
                 continue
+            def _num(idx: int):
+                try:
+                    value = float(f[idx])
+                    return value if value == value else None
+                except (IndexError, TypeError, ValueError):
+                    return None
+
             out[var[2:]] = {
                 "name": f[1], "price": float(f[3]), "prev_close": float(f[4]),
                 "pct": float(f[32]), "high": float(f[33]), "low": float(f[34]),
                 "volume": float(f[6]), "amount": float(f[37]) if f[37] else 0.0,
                 "time": f[30],
+                "mktcap": _num(45), "float_mktcap": _num(44),
+                "pe_dynamic": _num(52), "pe_ttm": _num(39), "pb": _num(46),
             }
     return out
 
@@ -150,11 +173,23 @@ def cached_kline(symbol: str, period: str, count: int, cache_dir: Path,
     fp = cache_dir / f"{symbol}_{'qfq' if qfq else ''}{period}.csv"
     need = int(min_rows) if min_rows else min(int(count), 100)
     if not force and fp.exists():
-        age_h = (time.time() - fp.stat().st_mtime) / 3600
+        now_ts = time.time()
+        cached_at = fp.stat().st_mtime
+        age_h = (now_ts - cached_at) / 3600
         if age_h <= cache_hours:
             try:
                 df = pd.read_csv(fp, parse_dates=["date"])
-                if len(df) >= need:
+                # 当日盘中缓存不能在过了收盘确认时间后继续作为收盘数据使用。
+                stale = False
+                if period in ("day", "week") and len(df):
+                    ready = pd.Timestamp(df.date.iat[-1]).normalize().tz_localize(CN_TZ) + pd.Timedelta(hours=15, minutes=5)
+                    if period == "week":
+                        ready += pd.Timedelta(days=4 - ready.weekday())
+                    # The qfq provider can omit today's bar from an intraday response.
+                    if qfq:
+                        ready = max(ready, close_cutoff(datetime.fromtimestamp(now_ts, CN_TZ)))
+                    stale = cached_at < ready.timestamp() <= now_ts
+                if len(df) >= need and not stale:
                     return df
             except Exception:  # noqa: BLE001
                 pass

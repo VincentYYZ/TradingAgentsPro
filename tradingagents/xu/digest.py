@@ -2,7 +2,7 @@
 """持仓日报（徐老师选股移植版）：逐日汇总持仓中的三类事件并写入 reports。
 
 三类事件（含申万一级行业）：
-1. 趋势形成：短线翻红（过短期趋势）/ 长线翻粉（长线翻多）——按通道状态 since_date 判定"当日翻转"；
+1. 趋势变化：逐线比较已知的前后状态，分别记录转多和转空；
 2. 底部钝化新出现：底部状态当日首次变为「钝化」（前一日不是）；
 3. 底部结构新形成：底部状态当日首次变为 70%/100%（含 70%→100% 升级）。
 
@@ -25,18 +25,13 @@ from pathlib import Path
 
 import pandas as pd
 
-from .datasource import (batch_klines, cut_asof, estimate_kline_count, fetch_kline,
+from .datasource import (batch_klines, close_cutoff, completed_days, cut_asof, estimate_kline_count, fetch_kline,
                          to_tencent_symbol)
 from .sectors import SW_L1_LIST, load_sw_cache
 from .service import _cache_dir, _norm_asof, get_config, saved_portfolio
-from .xu_rules import active_structure, analyze
+from .xu_rules import active_structure, analyze, display_status
 
 STATUS_TEXT = {"100": "100%", "70": "70%", "dunhua": "钝化", "invalid": "失效", "idle": "未触发", "none": "—"}
-TREND_TYPE = {
-    "short": "短线翻红（过短期趋势）",
-    "long": "长线翻粉（长线翻多）",
-    "both": "短线翻红+长线翻粉",
-}
 
 
 # ---------------------------------------------------------------- 事件扫描
@@ -63,6 +58,7 @@ def _scan_holdings(codes: list[str], code_name: dict, sw: dict, cfg: dict, cache
         if sub is None or len(sub) < 120 or str(sub["date"].iloc[-1])[:10] != asof:
             continue
         try:
+            sub = sub.tail(cfg["data"]["kline_count"])
             today = analyze(sub.reset_index(drop=True), code_name.get(code, code), code)
             prev_df = sub.iloc[:-1].reset_index(drop=True)
             prev = analyze(prev_df, code_name.get(code, code), code) if len(prev_df) >= 120 else None
@@ -73,7 +69,7 @@ def _scan_holdings(codes: list[str], code_name: dict, sw: dict, cfg: dict, cache
         b, t, ch = today["bottom"], today["top"], today["channel"]
         st = stats.setdefault(industry, {"total": 0, "dunhua": 0, "trend": 0, "struct": 0})
         st["total"] += 1
-        if b["status"] == "dunhua":
+        if display_status(b) == "dunhua":
             st["dunhua"] += 1
         if ch["short"]["state"] == "红":
             st["trend"] += 1
@@ -86,32 +82,17 @@ def _scan_holdings(codes: list[str], code_name: dict, sw: dict, cfg: dict, cache
             "trend_state": today["trend_state"], "position": ch["position"],
             "td_text": today["td_text"], "level": b.get("level"),
             "fail_line": b.get("fail_line"), "correction_line": b.get("correction_line"),
-            "bottom_status": b["status"], "top_status": t["status"],
+            "bottom_status": display_status(b), "top_status": display_status(t),
         }
 
-        # ① 趋势形成（当日翻转）
-        short_flip = ch["short"]["since_date"] == asof
-        long_flip = ch["long"]["since_date"] == asof
-        if short_flip or long_flip:
-            if short_flip and long_flip:
-                base["type"] = TREND_TYPE["both"]
-            elif short_flip:
-                base["type"] = TREND_TYPE["short"]
-            else:
-                base["type"] = TREND_TYPE["long"]
-            rows.append({**base, "kind": "trend"})
+        if today["trend_event"]:
+            rows.append({**base, "kind": "trend", "type": today["trend_event"]})
 
-        if prev is None:
-            continue
-        pb = prev["bottom"]
         # ② 底部钝化新出现
-        if b["status"] == "dunhua" and pb["status"] != "dunhua":
+        if prev and display_status(b) == "dunhua" and display_status(prev["bottom"]) != "dunhua":
             rows.append({**base, "kind": "dunhua"})
         # ③ 底部结构新形成（首次变为 70%/100%，含 70%→100% 升级）
-        new_struct = active_structure(b) and (
-            not active_structure(pb) or (pb["status"] == "70" and b["status"] == "100")
-        )
-        if new_struct:
+        if b["event"]:
             rows.append({**base, "kind": "struct"})
     return rows, stats
 
@@ -126,12 +107,12 @@ def _render_report(asof: str, scanned: int, trend: list[dict], dunhua: list[dict
     lines = [
         f"# 徐老师持仓日报 · {asof}",
         "",
-        f"> 持仓扫描 {scanned} 只 ｜ 趋势形成 **{len(trend)}** 只 ｜ 底部钝化新出现 **{len(dunhua)}** 只 "
-        f"｜ 底部结构新形成 **{len(struct)}** 只",
+        f"> 持仓扫描 {scanned} 只 ｜ 趋势变化 **{len(trend)}** 只 ｜ 底部钝化新出现 **{len(dunhua)}** 只 "
+        f"｜ 底部结构形成或确认 **{len(struct)}** 只",
         "",
-        f"## ① 趋势形成（{len(trend)} 只）",
+        f"## ① 趋势变化（含翻空，{len(trend)} 只）",
         "",
-        "| 代码 | 名称 | 行业 | 现价 | 涨跌% | 类型 | 趋势 | 仓位 | 建议 |",
+        "| 代码 | 名称 | 行业 | 收盘 | 涨跌% | 类型 | EMA通道 | 模型基准 | 观察 |",
         "|---|---|---|---|---|---|---|---|---|",
     ]
     for r in trend:
@@ -152,7 +133,7 @@ def _render_report(asof: str, scanned: int, trend: list[dict], dunhua: list[dict
                      f"{r['td_text']} | {r['advice']} |")
     lines += [
         "",
-        f"## ③ 底部结构新形成（{len(struct)} 只）",
+        f"## ③ 底部结构形成或确认（{len(struct)} 只）",
         "",
         "| 代码 | 名称 | 行业 | 现价 | 底部结构 | 纠错线 | 九转 | 建议 |",
         "|---|---|---|---|---|---|---|---|",
@@ -261,8 +242,10 @@ def generate_digest(asof: str | None = None) -> dict:
     asof = _norm_asof(asof)
 
     if not asof:
-        idx = fetch_kline("sh000001", "day", 20)
+        idx = completed_days(fetch_kline("sh000001", "day", 20))
         asof = str(idx["date"].iloc[-1])[:10]
+    elif asof > close_cutoff().date().isoformat():
+        raise ValueError("该交易日尚未收盘确认")
 
     from .service import _name_maps
     _, code_name = _name_maps(cache)
@@ -279,9 +262,11 @@ def generate_digest(asof: str | None = None) -> dict:
     dunhua = [r for r in rows if r["kind"] == "dunhua"]
     struct = [r for r in rows if r["kind"] == "struct"]
     scanned = sum(v["total"] for v in day_stats.values())
+    if not scanned:
+        raise ValueError("无当日已收盘的有效持仓行情，不写入空报告")
 
     markdown = _render_report(asof, scanned, trend, dunhua, struct)
-    decision = (f"观察：趋势 {len(trend)} 只 / 钝化 {len(dunhua)} 只 / 结构 {len(struct)} 只")
+    decision = (f"观察：趋势变化 {len(trend)} 只 / 钝化 {len(dunhua)} 只 / 结构 {len(struct)} 只")
     report_id = _upsert_report(asof, decision, markdown)
     _write_stats(cache, asof, day_stats)
 
@@ -296,7 +281,7 @@ def backfill(start: str) -> dict:
     """补历史：从 start 起逐日生成日报与统计（逐日调用，幂等）。"""
     start = _norm_asof(start) or start
     idx = fetch_kline("sh000001", "day", 800)
-    days = [str(d)[:10] for d in idx["date"] if str(d)[:10] >= start]
+    days = [str(d)[:10] for d in completed_days(idx)["date"] if str(d)[:10] >= start]
     out = []
     for day in days:
         try:

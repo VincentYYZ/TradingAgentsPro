@@ -15,9 +15,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .datasource import batch_klines, cut_asof, estimate_kline_count, to_tencent_symbol
+from .datasource import batch_klines, completed_days, cut_asof, estimate_kline_count, to_tencent_symbol
 from .scan import build_universe
-from .xu_rules import analyze
+from .xu_rules import analyze, display_status
 
 
 def _fetch_members(universe: pd.DataFrame, cfg: dict, cache_dir: Path, bars: int,
@@ -55,7 +55,9 @@ def _normalize_frames(klines: dict, universe: pd.DataFrame, bars: int) -> dict[s
         df = klines.get(sym)
         if df is None or len(df) < 60:
             continue
-        d = df.tail(bars).copy()
+        d = completed_days(df).tail(bars).copy()
+        if len(d) < 60:
+            continue
         base = float(d["close"].iloc[0])
         if base <= 0:
             continue
@@ -97,9 +99,9 @@ def _payload_from_analysis(res: dict, idx: pd.DataFrame, close_df: pd.DataFrame,
         "pct20": round((idx["close"].iloc[-1] / idx["close"].iloc[-21] - 1) * 100, 2) if len(idx) >= 21 else None,
         **{f"pct{days}": period_return(idx["close"].to_numpy(), days) for days in OVERVIEW_RETURN_PERIODS},
         "verdict": res.get("verdict"),
-        "bottom_status": res.get("bottom", {}).get("status"),
+        "bottom_status": display_status(res.get("bottom", {})),
         "bottom_label": res.get("bottom", {}).get("label"),
-        "top_status": res.get("top", {}).get("status"),
+        "top_status": display_status(res.get("top", {})),
         "position": ch.get("position"),
         "trend_text": res.get("trend_short"),
         "td_text": res.get("td_text"),

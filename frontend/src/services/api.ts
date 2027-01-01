@@ -1,4 +1,6 @@
 import type { PlanRequest, XuPlan } from '@/types/xuPlan'
+import type { XuStockFavoritesSnapshot, XuStockFundamentals } from '@/types'
+import type { XuScreenComplete, XuScreenPlan, XuScreenResponse } from '@/types/xuPortfolioScreen'
 import type { AnalysisRequest, AnalysisResponse, Announcement, AuthUser, AuthVerifyResponse, JobStatus, AnalysisReport, KlineResponse, LatestAnnouncementResponse, PortfolioImportState, PortfolioOverviewResponse, PortfolioPositionInput, Report, ReportDetail, ReportListResponse, RuntimeConfig, RuntimeConfigUpdate, RuntimeConfigUpdateResponse, RuntimeWarmupRequest, RuntimeWarmupResponse, WatchlistItem, WatchlistBatchResponse, ScheduledAnalysis, ScheduledBatchTriggerResponse, StockSearchResult, TrackingBoardResponse, UserToken, UserTokenCreateRequest, WecomWarmupRequest, WecomWarmupResponse, FeedbackItem, FeedbackListResponse, FeedbackUnreadResponse, XuMarketResponse, XuSectorCatalog, XuSectorScanResponse, XuSectorCurveResponse, XuStockResponse, XuScanResponse, XuSectorsOverviewResponse, XuSectorsLiveResponse, XuEmIndustryStocksResponse, XuVolumePoolIndustryResponse, XuSectorRotationResponse, XuCurvesResponse, XuPortfolioResponse, XuDigestResponse, XuDigestStatsResponse, LimitUpOverviewResponse, LimitUpIndicatorsResponse, LimitUpRangeResponse, LimitUpKlineResponse, MacroOverseasResponse, MacroCnMarketResponse, MacroFuturesResponse, MacroFundsResponse, MacroOptionsResponse, MacroRatesResponse, MacroMonthlyResponse, MacroFlowsResponse, MacroHoldersResponse, MacroValuationResponse } from '@/types'
 
 import type { ForecastDashboard, ForecastExperiment, HistoricalReplay } from '@/types/forecast'
@@ -380,6 +382,30 @@ class ApiService {
         return this.request<XuStockResponse>(`/v1/xu/stock/${encodeURIComponent(code)}${force ? '?force=true' : ''}`)
     }
 
+    async screenXuPortfolio(prompt: string, tokens: string[]): Promise<XuScreenResponse> {
+        return this.request('/v1/xu/portfolio/screen', { method: 'POST', body: JSON.stringify({ prompt, tokens }) })
+    }
+
+    async runXuPortfolioScreen(plan: XuScreenPlan, tokens: string[]): Promise<XuScreenComplete> {
+        return this.request('/v1/xu/portfolio/screen/run', { method: 'POST', body: JSON.stringify({ plan, tokens }) })
+    }
+
+    async getXuPeriods(code: string) {
+        return this.request<{
+            asof: string; environment: string; checks: string[]
+            rows: { period: string; asof?: string; bars?: number; bottom?: string; top?: string
+                bottom_turn?: string; top_turn?: string; td?: string; dif?: number; error?: string }[]
+        }>(`/v1/xu/periods/${encodeURIComponent(code)}`)
+    }
+
+    async getXuStockQuote(code: string): Promise<{ code: string; name?: string; price?: number; pct?: number; mktcap?: number | null; float_mktcap?: number | null; pe_dynamic?: number | null; pe_ttm?: number | null; pb?: number | null; time?: string; source?: string; error?: string }> {
+        return this.request(`/v1/xu/stock/${encodeURIComponent(code)}/quote`)
+    }
+
+    async getXuStockFundamentals(code: string, force = false): Promise<XuStockFundamentals> {
+        return this.request(`/v1/xu/stock/${encodeURIComponent(code)}/fundamentals${force ? '?force=true' : ''}`)
+    }
+
     async getXuStockCandles(code: string, period: string): Promise<{ code: string; period: string; adjust: string; candles: Array<{ date: string; open: number; high: number; low: number; close: number; volume: number }> }> {
         return this.request(`/v1/xu/stock/${encodeURIComponent(code)}/candles?period=${encodeURIComponent(period)}`)
     }
@@ -394,6 +420,21 @@ class ApiService {
 
     async deleteXuStockFavorite(code: string): Promise<{ items: Array<{ code: string; name: string; industry?: string }> }> {
         return this.request(`/v1/xu/stock-favorites/${encodeURIComponent(code)}`, { method: 'DELETE' })
+    }
+
+    async getXuStockFavoriteIndicators(force = false): Promise<XuStockFavoritesSnapshot> {
+        return this.request(`/v1/xu/stock-favorites/indicators${force ? '?force=true' : ''}`, { cache: 'no-store' })
+    }
+
+    async getXuStockNotes(): Promise<{ notes: Record<string, string> }> {
+        return this.request('/v1/xu/stock-notes')
+    }
+
+    async saveXuStockNote(code: string, text: string): Promise<{ code: string; text: string; updated?: string }> {
+        return this.request(`/v1/xu/stock-notes/${encodeURIComponent(code)}`, {
+            method: 'PUT',
+            body: JSON.stringify({ text }),
+        })
     }
 
     async getXuScan(params: { top_n?: number; industries?: string; force?: boolean } = {}): Promise<XuScanResponse> {
@@ -429,6 +470,10 @@ class ApiService {
         const q = new URLSearchParams()
         if (params.top_n) q.append('top_n', String(params.top_n))
         return this.request<XuEmIndustryStocksResponse>(`/v1/xu/em-industry/${encodeURIComponent(industry)}/stocks?${q}`)
+    }
+
+    async getXuEmIndustries(top_n = 20): Promise<{ count: number; date?: string; industries: Array<{ industry: string; members: number; selected: number; mktcap?: number }> }> {
+        return this.request(`/v1/xu/em-industries?top_n=${top_n}`)
     }
 
     async getXuVolumePoolIndustry(industry: string): Promise<XuVolumePoolIndustryResponse> {
@@ -470,6 +515,18 @@ class ApiService {
 
     async getXuSavedPortfolio(): Promise<{ tokens: string[] }> {
         return this.request<{ tokens: string[] }>('/v1/xu/portfolio/saved')
+    }
+
+    async getXuInspectionHoldings(): Promise<{ items: Array<{ code: string; name: string; industry?: string }>; count: number }> {
+        return this.request('/v1/xu/inspection-holdings')
+    }
+
+    async addXuInspectionHoldings(items: Array<{ code: string; name: string }>): Promise<{ items: Array<{ code: string; name: string; industry?: string }>; count: number }> {
+        return this.request('/v1/xu/inspection-holdings', { method: 'POST', body: JSON.stringify({ items }) })
+    }
+
+    async removeXuInspectionHolding(code: string): Promise<{ items: Array<{ code: string; name: string; industry?: string }>; count: number }> {
+        return this.request(`/v1/xu/inspection-holdings/${encodeURIComponent(code)}`, { method: 'DELETE' })
     }
 
     async saveXuPortfolio(tokens: string[], merge = true): Promise<{ tokens: string[] }> {

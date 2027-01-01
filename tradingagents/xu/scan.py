@@ -14,12 +14,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .datasource import batch_klines, cut_asof, estimate_kline_count, fetch_stock_list, to_tencent_symbol
+from .datasource import batch_klines, completed_days, cut_asof, estimate_kline_count, fetch_stock_list, to_tencent_symbol
 from .sectors import load_sw_cache
-from .xu_rules import active_structure, analyze, dunhua_nine, summarize_row
+from .xu_rules import active_structure, analyze, display_status, dunhua_nine, summarize_row
 
 STATUS_ORDER = {"100": 0, "70": 1, "dunhua": 2, "invalid": 3, "idle": 4, "none": 5}
-STATUS_TEXT = {"100": "100%", "70": "70%", "dunhua": "钝化", "invalid": "失效", "idle": "未触发", "none": "—"}
+STATUS_TEXT = {"100": "100%", "70": "70%", "dunhua": "钝化", "invalid": "失效", "idle": "未触发", "none": "—", "corrected": "已纠错"}
 
 
 def build_universe(cfg: dict, cache_dir: Path, industry: str | None = None,
@@ -78,11 +78,12 @@ def scan_universe(universe: pd.DataFrame, cfg: dict, cache_dir: Path,
         df = klines.get(sym)
         if df is None or len(df) < min_bars:
             continue
+        df = completed_days(df)
         sub = cut_asof(df, asof) if asof else df
         if sub is None or len(sub) < min_bars:
             continue
         try:
-            res = analyze(sub.reset_index(drop=True), row["name"], row["code"])
+            res = analyze(sub.tail(data_cfg.get("kline_count", 320)), row["name"], row["code"])
         except Exception:  # noqa: BLE001
             continue
         res["mktcap"] = row.get("mktcap")
@@ -122,10 +123,10 @@ def forward_test(df_asof: pd.DataFrame, df_full: pd.DataFrame, res: dict, fwd_da
     out["high"] = round(float(seg["close"].max()), 2)
     out["low"] = round(float(seg["close"].min()), 2)
     try:
-        r2 = analyze(full.iloc[: end + 1].reset_index(drop=True), res.get("name", ""), res.get("code", ""))
-        out["status"] = r2["bottom"]["status"]
+        r2 = analyze(full.iloc[: end + 1].tail(320), res.get("name", ""), res.get("code", ""))
+        out["status"] = display_status(r2["bottom"])
         out["status_label"] = r2["bottom"]["label"]
-        out["top_status"] = r2["top"]["status"]
+        out["top_status"] = display_status(r2["top"])
     except Exception:  # noqa: BLE001
         pass
     line = (res.get("bottom") or {}).get("correction_line")
@@ -216,9 +217,11 @@ def simulate_rules(df: pd.DataFrame, start_idx: int, horizon: int = 60) -> dict 
     start_close = float(ohlcv[start, 3])
 
     def signal(i: int) -> dict:
-        return analyze(full.iloc[:i + 1].loc[valid[:i + 1]], "", "")
+        return analyze(full.iloc[:i + 1].loc[valid[:i + 1]].tail(320), "", "")
 
     base = signal(start)
+    if base["channel"]["position_pct"] is None:
+        return None
     weight = float(base["channel"]["position_pct"])
     strategy = _SimAccount(weight, 1 - weight, weight / start_close)
     trend = _SimAccount(weight, 1 - weight, weight / start_close)
@@ -232,8 +235,10 @@ def simulate_rules(df: pd.DataFrame, start_idx: int, horizon: int = 60) -> dict 
         ch, bottom, top = r["channel"], r["bottom"], r["top"]
         baseline = float(ch["position_pct"])
         bottom_ok, top_ok = active_structure(bottom), active_structure(top)
-        new_bottom = (bottom_ok and not previous_bottom) or dunhua_nine(bottom, r.get("td_bottom", 0))
-        new_top = (top_ok and not previous_top) or dunhua_nine(top, r.get("td_top", 0))
+        new_bottom = (bottom_ok and not previous_bottom and bottom.get("event", "形成") == "形成")
+        new_top = (top_ok and not previous_top and top.get("event", "形成") == "形成")
+        new_bottom |= dunhua_nine(bottom, r.get("td_bottom", 0))
+        new_top |= dunhua_nine(top, r.get("td_top", 0))
         # 截止日可能同时保留上一波的反向结构，按较新的事件初始化。
         if new_bottom and new_top:
             def event_date(s: dict) -> str:
@@ -244,10 +249,10 @@ def simulate_rules(df: pd.DataFrame, start_idx: int, horizon: int = 60) -> dict 
         reason = "趋势基准仓位变化"
         if overlay:
             side = r[overlay]
-            if not active_structure(side) and side["status"] != "dunhua":
+            if not active_structure(side) and display_status(side) != "dunhua":
                 overlay = None
                 reason = "结构纠错或钝化消失：回到趋势基准"
-            elif side["status"] == "dunhua" and (
+            elif display_status(side) == "dunhua" and (
                 baseline != previous_weight or (previous_top if overlay == "top" else previous_bottom)
             ):
                 # 结构退回普通钝化，不得沿用旧的结构信号。
@@ -261,7 +266,7 @@ def simulate_rules(df: pd.DataFrame, start_idx: int, horizon: int = 60) -> dict 
             overlay = None
         target = baseline
         if overlay:
-            status = r[overlay]["status"]
+            status = display_status(r[overlay])
             signal_name = "钝化加9" if status == "dunhua" else f"结构{status}%"
             if overlay == "top":
                 target, reason = baseline * 0.5, f"顶部{signal_name}：基准仓位减半"
@@ -287,7 +292,10 @@ def simulate_rules(df: pd.DataFrame, start_idx: int, horizon: int = 60) -> dict 
         for account in (strategy, trend, holding):
             account.mark(account.value(close))
         if i < end:
-            next_baseline, next_target, next_reason = targets(signal(i))
+            current = signal(i)
+            if current["channel"]["position_pct"] is None:
+                return None
+            next_baseline, next_target, next_reason = targets(current)
             if next_baseline != baseline:
                 signal_dates[0] = date
             if next_target != target:
@@ -343,7 +351,7 @@ def sector_summary(results: list[dict]) -> pd.DataFrame:
         return pd.DataFrame()
     df = pd.DataFrame([{
         "industry": r.get("industry", ""),
-        "status": "invalid" if r["bottom"].get("corrected") else r["bottom"]["status"],
+        "status": display_status(r["bottom"]),
         "verdict": r["verdict"],
         "pct": r["pct"],
         "name": r["name"],

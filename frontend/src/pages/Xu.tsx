@@ -1,32 +1,41 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-    Activity, BarChart3, Briefcase, CalendarClock,
-    FileText, Loader2, Play, RefreshCw, Repeat, Save, Search, Sparkles, Star, TrendingUp, X,
+    Activity,
+    FileText, Loader2, Play, RefreshCw, Repeat, Search, Sparkles, Star, TrendingUp, X,
 } from 'lucide-react'
 import {
     CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts'
 import { api } from '@/services/api'
 import XuStockCandles from '@/components/XuStockCandles'
+import XuStockValuation from '@/components/XuStockValuation'
 import XuPlanPanel from '@/components/XuPlanPanel'
+import XuPeriodReview from '@/components/XuPeriodReview'
 import XuStockCandleModal from '@/components/XuStockCandleModal'
 import { AdviceCell, IndicatorCells, PathBadge, PositionBadge, StatusBadge } from '@/components/XuIndicators'
 import type { XuStockCandleTarget } from '@/components/XuStockCandleModal'
-import { sortXuPortfolio, toggleXuSort } from '@/utils/xuPortfolioSort'
 import { favoriteNamesText, groupXuFavorites } from '@/utils/xuFavorites'
+import { latestXuQuote } from '@/utils/xuQuote'
+import {
+    mapWithConcurrency, matchStockCandidates, parseStockTokens, replaceStockToken, stockCodeOf,
+} from '@/utils/xuStockQuery'
+import {
+    describeStockFilter, matchesStockFilter, toggleFilterOption,
+} from '@/utils/xuStockFilter'
+import type { DunhuaFilter, PositionFilter, StructureFilter } from '@/utils/xuStockFilter'
 import type {
-    StockSearchResult, XuChannel, XuCurvesResponse, XuEmIndustryStocksResponse, XuMarketResponse, XuPortfolioItem, XuScanResponse, XuSectorRotationResponse, XuSectorsLiveResponse, XuVolumePoolIndustryResponse,
-    XuSectorCurveResponse, XuSectorRow, XuSectorScanResponse, XuSectorsOverviewResponse,
-    XuSimulation, XuStockResponse,
+    StockSearchResult, XuChannel, XuCurvesResponse, XuEmIndustryStocksResponse, XuMarketResponse, XuScanResponse, XuSectorRotationResponse, XuSectorsLiveResponse, XuVolumePoolIndustryResponse,
+    XuSectorScanResponse, XuSectorsOverviewResponse,
+    XuStockFavoritesSnapshot, XuStockResponse,
 } from '@/types'
 
 // ──────────────────────────── 展示组件 ────────────────────────────
-function LeaderTag({ rankCap, rankVol, volText = '量能龙头' }: { rankCap?: number; rankVol?: number; volText?: string }) {
+function LeaderTag({ rankCap, rankVol, volText = '成交量第一' }: { rankCap?: number; rankVol?: number; volText?: string }) {
     const isCapLeader = rankCap != null && rankCap <= 20
     if (!isCapLeader && rankVol !== 1) return null
     return (
         <span className="inline-flex items-center gap-1 ml-1 align-middle">
-            {isCapLeader && <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[10px] font-medium">龙头</span>}
+            {isCapLeader && <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[10px] font-medium">市值前20</span>}
             {rankVol === 1 && <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-400 text-[10px] font-medium">{volText}</span>}
         </span>
     )
@@ -61,48 +70,12 @@ function fmtPct(v: unknown): string {
     return `${n >= 0 ? '+' : ''}${n.toFixed(2)}%`
 }
 
-function SimulationCell({ sim, sim_text, sim_detail }: {
-    sim?: XuSimulation | null; sim_text?: string; sim_detail?: string
-}) {
-    if (!sim) return <td className="px-2 py-1.5 text-slate-500" title={sim_detail}>{sim_text || '—'}</td>
-    const percent = (value: number) => `${(value * 100).toFixed(2)}%`
-    const points = (value: number) => `${value >= 0 ? '+' : ''}${(value * 100).toFixed(2)} 个百分点`
+function FilterChip({ active, children, onClick }: { active: boolean; children: React.ReactNode; onClick: () => void }) {
     return (
-        <td className="px-2 py-1.5 min-w-[17rem] text-xs tabular-nums text-slate-600 dark:text-slate-300">
-            <div className="flex flex-wrap gap-x-3">
-                <span><strong>策略 {fmtPct(sim.sys_pct * 100)}</strong></span>
-                <span>纯趋势 {fmtPct(sim.trend_pct * 100)}</span>
-                <span>持有 {fmtPct(sim.bh_pct * 100)}</span>
-            </div>
-            <div className="text-slate-500">超额：较持有 {points(sim.sys_pct - sim.bh_pct)}，较纯趋势 {points(sim.sys_pct - sim.trend_pct)}</div>
-            <details className="mt-1 whitespace-normal max-w-sm">
-                <summary className="cursor-pointer text-sky-600 dark:text-sky-400">成交与风险明细（策略 {sim.ops.length} 笔）</summary>
-                <div className="mt-1 space-y-1">
-                    <p>{sim.start_date} 至 {sim.end_date}（{sim.bars} 根日线）｜策略仓位 {percent(sim.start_pos)} → {percent(sim.pos)}</p>
-                    <p>最大回撤：策略 {percent(sim.sys_drawdown)}／纯趋势 {percent(sim.trend_drawdown)}／持有 {percent(sim.bh_drawdown)}</p>
-                    <p>累计换手：策略 {percent(sim.sys_turnover)}／纯趋势 {percent(sim.trend_turnover)}</p>
-                    {([['策略', sim.ops], ['纯趋势', sim.trend_ops]] as const).map(([label, trades]) => (
-                        <div key={label}>
-                            <p className="font-medium">{label}成交（{trades.length} 笔）</p>
-                            {trades.map(trade => (
-                                <p key={trade.date}>{trade.date} {trade.action} @ {trade.price}，{percent(trade.pos_before)} → {percent(trade.pos_after)}
-                                    {' '}（{trade.signal_date} 信号：{trade.reason}）</p>
-                            ))}
-                        </div>
-                    ))}
-                </div>
-            </details>
-        </td>
-    )
-}
-
-function SimulationNote() {
-    return (
-        <div className="space-y-1 text-xs text-slate-500">
-            <p>逐股比较前复权日线，不是组合收益或老师实盘。按个股趋势 10／6／4／0 成起步，持有对照始终满仓。请选择有后续行情的截止日。</p>
-            <p>结构转折（70%）、直接确认（100%）或同日钝化加 9 触发模拟。顶部减半、短线未过时底部加 20 个百分点是模型假设，确认升级不重复交易。</p>
-            <p>收盘确认，下一可成交日开盘执行（买入成本 0.03%，卖出 0.08%）。未模拟大盘总仓位、分钟级配合或独立止损。</p>
-        </div>
+        <button type="button" aria-pressed={active} onClick={onClick}
+            className={`px-2 py-1 rounded-md border text-xs transition-colors ${active ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400 font-medium' : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-blue-400'}`}>
+            {children}
+        </button>
     )
 }
 
@@ -191,9 +164,34 @@ function emptyRow(): JSX.Element {
     )
 }
 
-const FWD_OPTIONS = [0, 1, 3, 5, 10, 20]
 const LEGACY_STOCK_FAVORITES_KEY = 'xu-stock-favorites'
 type StockFavorite = { code: string; name: string; industry?: string }
+type StockRow = { token: string; data: XuStockResponse }
+type StockIssue = { token: string; reason: string; candidates?: StockSearchResult[] }
+type ResolvedStockToken = { token: string; code?: string; candidates?: StockSearchResult[]; error?: string }
+type StockFilterMeta = { title: string; scanned: number; matched: number; asof?: string; note: string; conditions: string[] }
+type StockEntry = { token: string; code: string; name?: string }
+type StockRead = {
+    kind: 'query' | 'filter'
+    read: (refresh: boolean) => Promise<{ rows: StockRow[]; issues: StockIssue[]; meta?: StockFilterMeta }>
+}
+
+async function fetchStockRows(entries: StockEntry[], issues: StockIssue[]): Promise<StockRow[]> {
+    if (!entries.length) return []
+    const res = await api.getXuPortfolio({ tokens: entries.map(entry => entry.code) })
+    const byCode = new Map((res.items || []).map(data => [stockCodeOf(data.code) || data.code, data]))
+    const rows: StockRow[] = []
+    for (const entry of entries) {
+        const data = byCode.get(entry.code)
+        if (data && !data.error) {
+            const named = entry.name && (!data.name || data.name === data.code) ? { ...data, name: entry.name } : data
+            rows.push({ token: entry.token, data: named })
+        } else {
+            issues.push({ token: entry.token, reason: data?.error || '未取得该股的日线分析结果' })
+        }
+    }
+    return rows
+}
 
 function loadLegacyStockFavorites(): StockFavorite[] {
     try {
@@ -229,15 +227,13 @@ async function copyTextToClipboard(text: string) {
 }
 
 // ──────────────────────────── 主页面 ────────────────────────────
-type TabKey = 'market' | 'plan' | 'rotation' | 'sector' | 'stock' | 'portfolio' | 'scan'
+type TabKey = 'market' | 'plan' | 'rotation' | 'stock' | 'scan'
 
 const TABS: Array<{ key: TabKey; label: string; icon: typeof Activity }> = [
     { key: 'market', label: '大盘看板', icon: Activity },
     { key: 'plan', label: '联动推演', icon: TrendingUp },
     { key: 'rotation', label: '板块轮动', icon: Repeat },
-    { key: 'sector', label: '板块扫描', icon: BarChart3 },
     { key: 'stock', label: '个股检查', icon: Search },
-    { key: 'portfolio', label: '我的持仓', icon: Briefcase },
     { key: 'scan', label: '结构扫描', icon: Sparkles },
 ]
 
@@ -248,12 +244,16 @@ export default function Xu() {
     // ── 大盘 ──
     const [market, setMarket] = useState<XuMarketResponse | null>(null)
     const [marketLoading, setMarketLoading] = useState(false)
+    const [marketError, setMarketError] = useState('')
+    const marketPending = useRef(false)
     const [overview, setOverview] = useState<XuSectorsOverviewResponse | null>(null)
     const [overviewLoading, setOverviewLoading] = useState(false)
+    const [overviewError, setOverviewError] = useState('')
+    const overviewPending = useRef(false)
     const [sectorLive, setSectorLive] = useState<XuSectorsLiveResponse | null>(null)
     const [sectorLiveLoading, setSectorLiveLoading] = useState(false)
     const [sectorLiveError, setSectorLiveError] = useState('')
-    const sectorLiveRequest = useRef(0)
+    const sectorLivePending = useRef(false)
     // ── 板块轮动 ──
     const [rotation, setRotation] = useState<XuSectorRotationResponse | null>(null)
     const [rotationLoading, setRotationLoading] = useState(false)
@@ -268,40 +268,50 @@ export default function Xu() {
     const [emStocksLoading, setEmStocksLoading] = useState(false)
     const [candleTarget, setCandleTarget] = useState<XuStockCandleTarget | null>(null)
 
-    // ── 板块扫描 ──
+    // ── 行业列表 ──
     const [industries, setIndustries] = useState<string[]>([])
-    const [industry, setIndustry] = useState('')
-    const [sectorTopN, setSectorTopN] = useState(40)
-    const [sectorAsof, setSectorAsof] = useState('')
-    const [sectorFwd, setSectorFwd] = useState(0)
-    const [sectorSimulate, setSectorSimulate] = useState(false)
-    const [sectorScan, setSectorScan] = useState<XuSectorScanResponse | null>(null)
-    const [sectorCurve, setSectorCurve] = useState<XuSectorCurveResponse | null>(null)
-    const [sectorLoading, setSectorLoading] = useState(false)
 
     // ── 个股检查 ──
     const [stockInput, setStockInput] = useState('')
-    const [stock, setStock] = useState<XuStockResponse | null>(null)
-    const [stockMatches, setStockMatches] = useState<StockSearchResult[]>([])
+    const [stockRows, setStockRows] = useState<StockRow[]>([])
+    const [stockIssues, setStockIssues] = useState<StockIssue[]>([])
+    const [stockExpanded, setStockExpanded] = useState<Set<string>>(new Set())
     const [stockLoading, setStockLoading] = useState(false)
+    const [stockRefreshing, setStockRefreshing] = useState(false)
+    const [stockRefreshError, setStockRefreshError] = useState('')
+    const [stockUpdatedAt, setStockUpdatedAt] = useState<number | null>(null)
+    const [stockDetailRefresh, setStockDetailRefresh] = useState(0)
+    const stockRead = useRef<StockRead | null>(null)
+    const stockReadPending = useRef(false)
+    const stockReadStarted = useRef(0)
+    const [filterClass, setFilterClass] = useState<'sw' | 'em'>('sw')
+    const [filterIndustries, setFilterIndustries] = useState<string[]>([])
+    const [filterDunhua, setFilterDunhua] = useState<DunhuaFilter[]>([])
+    const [filterStructure, setFilterStructure] = useState<StructureFilter[]>([])
+    const [filterPosition, setFilterPosition] = useState<PositionFilter[]>([])
+    const [emIndustries, setEmIndustries] = useState<string[]>([])
+    const [filterMeta, setFilterMeta] = useState<StockFilterMeta | null>(null)
+    const [stockNotes, setStockNotes] = useState<Record<string, string>>({})
+    const [stockNoteStatus, setStockNoteStatus] = useState<Record<string, 'saving' | 'saved' | 'error'>>({})
+    const noteTimers = useRef<Record<string, number>>({})
+    const notesLoaded = useRef(false)
     const [stockFavorites, setStockFavorites] = useState<StockFavorite[]>([])
+    const [favoriteSnapshot, setFavoriteSnapshot] = useState<XuStockFavoritesSnapshot | null>(null)
+    const [favoriteReadLoading, setFavoriteReadLoading] = useState(false)
+    const [favoriteReadError, setFavoriteReadError] = useState('')
+    const favoriteReadPending = useRef(false)
+    const favoriteListBusy = useRef(false)
+    const favoriteIndicatorRequest = useRef(0)
     const [favoritesLoading, setFavoritesLoading] = useState(true)
     const [favoritesError, setFavoritesError] = useState('')
     const [favoriteCopyStatus, setFavoriteCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle')
+    const [holdings, setHoldings] = useState<StockFavorite[]>([])
+    const [holdingsLoading, setHoldingsLoading] = useState(true)
+    const [holdingsError, setHoldingsError] = useState('')
+    const [holdingsSaving, setHoldingsSaving] = useState(false)
+    const [favoriteMenu, setFavoriteMenu] = useState<{ x: number; y: number; item: StockFavorite } | null>(null)
+    const holdingsLoaded = useRef(false)
     const stockRequest = useRef(0)
-
-    // ── 我的持仓 ──
-    const [tokensText, setTokensText] = useState('')
-    const [portfolioAsof, setPortfolioAsof] = useState('')
-    const [portfolioFwd, setPortfolioFwd] = useState(0)
-    const [portfolioSimulate, setPortfolioSimulate] = useState(false)
-    const [portfolioItems, setPortfolioItems] = useState<XuPortfolioItem[]>([])
-    const [portfolioSort, setPortfolioSort] = useState<{ key: string; desc: boolean }>({ key: '', desc: true })
-    const [unresolved, setUnresolved] = useState<string[]>([])
-    const [portfolioLoading, setPortfolioLoading] = useState(false)
-    const [digestRunning, setDigestRunning] = useState(false)
-    const [digestResult, setDigestResult] = useState<string>('')
-    const saveTimer = useRef<number | null>(null)
 
     // ── 买点扫描 ──
     const [scanTopN, setScanTopN] = useState(40)
@@ -310,27 +320,63 @@ export default function Xu() {
     const [scanResult, setScanResult] = useState<XuScanResponse | null>(null)
     const [scanCurves, setScanCurves] = useState<XuCurvesResponse | null>(null)
     const [scanLoading, setScanLoading] = useState(false)
+    const [eventsOnly, setEventsOnly] = useState(false)
+    const firstTier = (scanResult?.first_tier || []).filter(r => !eventsOnly || r.bottom_event)
+    const secondTier = (scanResult?.second_tier || []).filter(r => !eventsOnly || r.bottom_nine)
 
-    // ── 初始化：行业列表 / 服务端持仓 / 本地持仓 ──
+    // ── 初始化：行业列表 ──
     useEffect(() => {
         api.getXuSectors().then(res => {
             setIndustries(res.industries)
-            setIndustry(prev => prev || res.industries[0] || '')
         }).catch(e => setError(String(e?.message || e)))
-        api.getXuSavedPortfolio().then(async res => {
-            let local: string[] = []
-            try { local = JSON.parse(localStorage.getItem('xu-portfolio-tokens') || '[]') } catch { local = [] }
-            const server = res.tokens || []
-            const merged = server.length ? server : local
-            setTokensText(merged.join(' '))
-            try { localStorage.setItem('xu-portfolio-tokens', JSON.stringify(merged)) } catch { /* ignore */ }
-            if (!server.length && merged.length) {
-                try { await api.saveXuPortfolio(merged, true) } catch { /* ignore */ }
+    }, [])
+
+    useEffect(() => {
+        if (tab !== 'stock' || notesLoaded.current) return
+        notesLoaded.current = true
+        api.getXuStockNotes().then(res => setStockNotes(res.notes || {})).catch(() => { /* ignore */ })
+    }, [tab])
+
+    useEffect(() => {
+        if (filterClass !== 'em' || emIndustries.length) return
+        api.getXuEmIndustries().then(res => {
+            setEmIndustries((res.industries || [])
+                .filter(item => (item.mktcap ?? 0) >= 1200)
+                .map(item => item.industry))
+        }).catch(e => setError(`东财行业列表失败：${String((e as Error)?.message || e)}`))
+    }, [filterClass, emIndustries])
+
+    const invalidateFavoriteRead = useCallback(() => {
+        ++favoriteIndicatorRequest.current
+        favoriteReadPending.current = false
+        setFavoriteReadLoading(false)
+    }, [])
+
+    const loadFavoriteIndicators = useCallback(async (force = false) => {
+        if (favoriteListBusy.current || favoriteReadPending.current) return
+        const request = ++favoriteIndicatorRequest.current
+        favoriteReadPending.current = true
+        setFavoriteReadLoading(true)
+        try {
+            const result = await api.getXuStockFavoriteIndicators(force)
+            if (request !== favoriteIndicatorRequest.current) return
+            if (result.favorites) setStockFavorites(result.favorites)
+            setFavoriteSnapshot(result)
+            setFavoriteReadError('')
+        } catch (e) {
+            if (request === favoriteIndicatorRequest.current) setFavoriteReadError(`收藏数据刷新失败：${String((e as Error)?.message || e)}`)
+        } finally {
+            if (request === favoriteIndicatorRequest.current) {
+                favoriteReadPending.current = false
+                setFavoriteReadLoading(false)
             }
-        }).catch(() => { /* ignore */ })
+        }
     }, [])
 
     const loadStockFavorites = useCallback(async () => {
+        if (favoriteListBusy.current) return
+        favoriteListBusy.current = true
+        invalidateFavoriteRead()
         setFavoritesLoading(true)
         setFavoritesError('')
         try {
@@ -345,38 +391,76 @@ export default function Xu() {
         } catch (e) {
             setFavoritesError(`收藏加载失败：${String((e as Error)?.message || e)}`)
         } finally {
+            favoriteListBusy.current = false
             setFavoritesLoading(false)
         }
-    }, [])
+        void loadFavoriteIndicators()
+    }, [invalidateFavoriteRead, loadFavoriteIndicators])
 
     useEffect(() => { void loadStockFavorites() }, [loadStockFavorites])
 
+    const loadHoldings = useCallback(async () => {
+        setHoldingsLoading(true)
+        setHoldingsError('')
+        try {
+            const res = await api.getXuInspectionHoldings()
+            setHoldings(res.items || [])
+        } catch (e) {
+            setHoldingsError(`我的持仓加载失败：${String((e as Error)?.message || e)}`)
+        } finally {
+            setHoldingsLoading(false)
+        }
+    }, [])
+
+    useEffect(() => {
+        if (tab !== 'stock' || holdingsLoaded.current) return
+        holdingsLoaded.current = true
+        void loadHoldings()
+    }, [tab, loadHoldings])
+
     const loadMarket = useCallback(async (force = false) => {
-        setMarketLoading(true); setError('')
-        try { setMarket(await api.getXuMarket(force)) }
-        catch (e) { setError(`大盘数据获取失败：${String((e as Error)?.message || e)}`) }
-        finally { setMarketLoading(false) }
+        if (marketPending.current) return
+        marketPending.current = true
+        setMarketLoading(true)
+        try {
+            setMarket(await api.getXuMarket(force))
+            setMarketError('')
+        } catch (e) {
+            setMarketError(`大盘数据获取失败：${String((e as Error)?.message || e)}`)
+        } finally {
+            marketPending.current = false
+            setMarketLoading(false)
+        }
     }, [])
 
     const loadOverview = useCallback(async (force = false) => {
-        setOverviewLoading(true); setError('')
-        try { setOverview(await api.getXuEmSectorsOverview({ force })) }
-        catch (e) { setError(`板块概览失败：${String((e as Error)?.message || e)}`) }
-        finally { setOverviewLoading(false) }
+        if (overviewPending.current) return
+        overviewPending.current = true
+        setOverviewLoading(true)
+        try {
+            setOverview(await api.getXuEmSectorsOverview({ force }))
+            setOverviewError('')
+        } catch (e) {
+            setOverviewError(`板块概览失败：${String((e as Error)?.message || e)}`)
+        } finally {
+            overviewPending.current = false
+            setOverviewLoading(false)
+        }
     }, [])
 
     const loadSectorLive = useCallback(async (force = false) => {
-        const request = ++sectorLiveRequest.current
-        setSectorLiveLoading(true); setSectorLiveError('')
+        if (sectorLivePending.current) return
+        sectorLivePending.current = true
+        setSectorLiveLoading(true)
         try {
             const res = await api.getXuEmSectorsLive({ force })
-            if (request !== sectorLiveRequest.current) return
             setSectorLive(res)
-            if (res.error) setSectorLiveError(res.error)
+            setSectorLiveError(res.error || '')
         } catch (e) {
-            if (request === sectorLiveRequest.current) setSectorLiveError(`实时板块涨幅失败：${String((e as Error)?.message || e)}`)
+            setSectorLiveError(`实时板块涨幅失败：${String((e as Error)?.message || e)}`)
         } finally {
-            if (request === sectorLiveRequest.current) setSectorLiveLoading(false)
+            sectorLivePending.current = false
+            setSectorLiveLoading(false)
         }
     }, [])
 
@@ -411,76 +495,315 @@ export default function Xu() {
     }, [rotationDays, rotationStart, rotationEnd])
 
     useEffect(() => {
-        if (tab === 'market' && !market) void loadMarket()
-        if (tab === 'market' && !overview) void loadOverview()
         if (tab === 'rotation' && !rotation) void loadRotation()
-    }, [tab, market, overview, rotation, loadMarket, loadOverview, loadRotation])
+    }, [tab, rotation, loadRotation])
 
     useEffect(() => {
         if (tab !== 'market') return
-        void loadSectorLive()
-        const timer = window.setInterval(() => { void loadSectorLive() }, 30000)
-        return () => window.clearInterval(timer)
-    }, [tab, loadSectorLive])
-
-    // ── 板块扫描 ──
-    const runSectorScan = async (force = false) => {
-        if (!industry) return
-        setSectorLoading(true); setError('')
-        setSectorCurve(null)
-        try {
-            const res = await api.getXuSectorScan(industry, {
-                top_n: sectorTopN, asof: sectorAsof || undefined, fwd_days: sectorFwd,
-                simulate: sectorSimulate, force,
-            })
-            setSectorScan(res)
-            try {
-                setSectorCurve(await api.getXuSectorCurve(industry, { top_n: sectorTopN, asof: sectorAsof || undefined }))
-            } catch { /* 曲线失败不阻塞 */ }
-        } catch (e) { setError(`板块扫描失败：${String((e as Error)?.message || e)}`) }
-        finally { setSectorLoading(false) }
-    }
+        const refreshSnapshots = () => {
+            if (document.hidden) return
+            void loadMarket()
+            void loadOverview()
+        }
+        const refreshLive = () => {
+            if (!document.hidden) void loadSectorLive()
+        }
+        const refreshVisible = () => {
+            refreshSnapshots()
+            refreshLive()
+        }
+        refreshVisible()
+        const snapshotTimer = window.setInterval(refreshSnapshots, 60_000)
+        const liveTimer = window.setInterval(refreshLive, 30_000)
+        document.addEventListener('visibilitychange', refreshVisible)
+        return () => {
+            window.clearInterval(snapshotTimer)
+            window.clearInterval(liveTimer)
+            document.removeEventListener('visibilitychange', refreshVisible)
+        }
+    }, [tab, loadMarket, loadOverview, loadSectorLive])
 
     // ── 个股检查 ──
-    const runStock = async (input = stockInput) => {
-        const query = input.trim()
-        if (!query) return
+    const executeStockRead = useCallback(async (source: StockRead, refresh: boolean) => {
         const request = ++stockRequest.current
-        setStock(null)
-        setStockMatches([])
-        setStockLoading(true); setError('')
-        try {
-            let code = query
-            if (!/^\d{6}(?:\.(?:SH|SZ|BJ))?$/i.test(query)) {
-                const { results } = await api.searchStocks(query)
-                if (request !== stockRequest.current) return
-                if (!results.length) {
-                    setError(`未找到「${query}」。请试试股票简称、部分名称或代码。`)
-                    return
-                }
-                const exact = results.filter(result => result.name.toUpperCase() === query.toUpperCase())
-                if (results.length !== 1 && exact.length !== 1) {
-                    setStockMatches(exact.length > 1 ? exact : results)
-                    return
-                }
-                code = (exact[0] || results[0]).symbol
-            }
-            const result = await api.getXuStock(code)
-            if (request === stockRequest.current) setStock(result)
-        } catch (e) {
-            if (request === stockRequest.current) setError(`个股查询失败：${String((e as Error)?.message || e)}`)
-        } finally {
-            if (request === stockRequest.current) setStockLoading(false)
+        stockReadPending.current = true
+        stockReadStarted.current = Date.now()
+        if (refresh) {
+            setStockRefreshing(true)
+        } else {
+            stockRead.current = source
+            setStockRows([])
+            setStockIssues([])
+            setStockExpanded(new Set())
+            setFilterMeta(null)
+            setStockUpdatedAt(null)
+            setStockRefreshing(false)
+            setStockLoading(true)
+            setError('')
         }
+        setStockRefreshError('')
+        try {
+            const result = await source.read(refresh)
+            if (request !== stockRequest.current) return
+            setStockRows(result.rows)
+            setStockIssues(result.issues)
+            setFilterMeta(result.meta || null)
+            setStockUpdatedAt(Date.now())
+        } catch (e) {
+            if (request !== stockRequest.current) return
+            const message = String((e as Error)?.message || e)
+            const action = refresh ? '刷新' : source.kind === 'filter' ? '板块筛选' : '个股查询'
+            setStockRefreshError(`${action}失败：${message}`)
+        } finally {
+            if (request === stockRequest.current) {
+                stockReadPending.current = false
+                setStockRefreshing(false)
+                setStockLoading(false)
+            }
+        }
+    }, [])
+
+    const refreshStockPage = useCallback((manual = false) => {
+        if (manual) void loadFavoriteIndicators(true)
+        setStockDetailRefresh(prev => prev + 1)
+        const source = stockRead.current
+        if (!source || stockReadPending.current) return
+        // Broad sector scans track the backend's ten-minute snapshot cycle.
+        if (!manual && source.kind === 'filter' && Date.now() - stockReadStarted.current < 10 * 60_000) return
+        void executeStockRead(source, true)
+    }, [executeStockRead, loadFavoriteIndicators])
+
+    useEffect(() => {
+        if (tab !== 'stock') return
+        const refreshQuotes = () => {
+            if (!document.hidden) void loadFavoriteIndicators()
+        }
+        const refreshAnalysis = () => {
+            if (!document.hidden) refreshStockPage()
+        }
+        const refreshVisible = () => {
+            refreshQuotes()
+            refreshAnalysis()
+        }
+        refreshVisible()
+        const analysisTimer = window.setInterval(refreshAnalysis, 60_000)
+        const quoteTimer = window.setInterval(refreshQuotes, 15_000)
+        document.addEventListener('visibilitychange', refreshVisible)
+        return () => {
+            window.clearInterval(analysisTimer)
+            window.clearInterval(quoteTimer)
+            document.removeEventListener('visibilitychange', refreshVisible)
+        }
+    }, [tab, loadFavoriteIndicators, refreshStockPage])
+
+    const runStockQuery = (input = stockInput) => {
+        const tokens = parseStockTokens(input)
+        if (!tokens.length) return
+        let resolved: ResolvedStockToken[] | undefined
+        void executeStockRead({ kind: 'query', read: async refresh => {
+            const resolvedTokens = resolved ?? await mapWithConcurrency<string, ResolvedStockToken>(tokens, 4, async token => {
+                const code = stockCodeOf(token)
+                if (code) return { token, code, candidates: [] as StockSearchResult[] }
+                try {
+                    const { results } = await api.searchStocks(token)
+                    return { token, ...matchStockCandidates(token, results) }
+                } catch (e) {
+                    return { token, error: `搜索失败：${String((e as Error)?.message || e)}` }
+                }
+            })
+            if (!resolvedTokens.some(item => item.error)) resolved = resolvedTokens
+            const issues: StockIssue[] = []
+            const entries: StockEntry[] = []
+            const seenCodes = new Set<string>()
+            for (const item of resolvedTokens) {
+                if (item.code) {
+                    if (seenCodes.has(item.code)) continue
+                    seenCodes.add(item.code)
+                    entries.push({ token: item.token, code: item.code })
+                } else if (item.error) {
+                    issues.push({ token: item.token, reason: item.error })
+                } else if (item.candidates?.length) {
+                    issues.push({ token: item.token, reason: 'ambiguous', candidates: item.candidates })
+                } else {
+                    issues.push({ token: item.token, reason: 'not_found' })
+                }
+            }
+            const rows = await fetchStockRows(entries, issues)
+            if (refresh && !rows.length && (entries.length || resolvedTokens.some(item => item.error))) {
+                throw new Error('暂未取得个股分析结果')
+            }
+            return { rows, issues }
+        } }, false)
     }
 
     const openStock = (code: string) => {
         setTab('stock')
         setStockInput(code)
-        void runStock(code)
+        void runStockQuery(code)
+    }
+
+    const chooseStockCandidate = (token: string, symbol: string) => {
+        const nextInput = replaceStockToken(stockInput, token, symbol)
+        setStockInput(nextInput)
+        void runStockQuery(nextInput)
+    }
+
+    const saveStockNoteNow = useCallback(async (code: string, text: string) => {
+        setStockNoteStatus(prev => ({ ...prev, [code]: 'saving' }))
+        try {
+            await api.saveXuStockNote(code, text)
+            setStockNoteStatus(prev => ({ ...prev, [code]: 'saved' }))
+        } catch {
+            setStockNoteStatus(prev => ({ ...prev, [code]: 'error' }))
+        }
+    }, [])
+
+    const updateStockNote = (code: string, text: string) => {
+        setStockNotes(prev => ({ ...prev, [code]: text }))
+        setStockNoteStatus(prev => ({ ...prev, [code]: 'saving' }))
+        const timers = noteTimers.current
+        if (timers[code]) window.clearTimeout(timers[code])
+        timers[code] = window.setTimeout(() => {
+            delete timers[code]
+            void saveStockNoteNow(code, text)
+        }, 600)
+    }
+
+    const flushStockNote = (code: string, text: string) => {
+        const timers = noteTimers.current
+        if (!timers[code]) return
+        window.clearTimeout(timers[code])
+        delete timers[code]
+        void saveStockNoteNow(code, text)
+    }
+
+    const addHolding = async (item: StockFavorite) => {
+        setFavoriteMenu(null)
+        setHoldingsSaving(true); setHoldingsError('')
+        try {
+            const res = await api.addXuInspectionHoldings([{ code: item.code, name: item.name }])
+            setHoldings(res.items || [])
+        } catch (e) {
+            setHoldingsError(`添加持仓失败：${String((e as Error)?.message || e)}`)
+        } finally {
+            setHoldingsSaving(false)
+        }
+    }
+
+    const removeHolding = async (item: StockFavorite) => {
+        setFavoriteMenu(null)
+        setHoldingsSaving(true); setHoldingsError('')
+        try {
+            const res = await api.removeXuInspectionHolding(item.code)
+            setHoldings(res.items || [])
+        } catch (e) {
+            setHoldingsError(`移除持仓失败：${String((e as Error)?.message || e)}`)
+        } finally {
+            setHoldingsSaving(false)
+        }
+    }
+
+    const toggleStockExpanded = (code: string) => {
+        setStockExpanded(prev => {
+            const next = new Set(prev)
+            if (next.has(code)) next.delete(code)
+            else next.add(code)
+            return next
+        })
+    }
+
+    const runStockFilter = () => {
+        if (!filterIndustries.length) { setError('请先选择至少一个板块'); return }
+        const selected = [...filterIndustries]
+        void executeStockRead({ kind: 'filter', read: async refresh => {
+            const candidates: Array<{ code: string; name?: string; bottom_status?: string | null; top_status?: string | null; position?: string | null }> = []
+            const seen = new Set<string>()
+            const issues: StockIssue[] = []
+            const dates = new Set<string>()
+            if (filterClass === 'sw') {
+                const results = await mapWithConcurrency(selected, 3, async (ind): Promise<{ ind: string; res?: XuSectorScanResponse; error?: string }> => {
+                    try { return { ind, res: await api.getXuSectorScan(ind, { top_n: 40 }) } }
+                    catch (e) { return { ind, error: String((e as Error)?.message || e) } }
+                })
+                for (const item of results) {
+                    if (item.error || item.res?.error) {
+                        issues.push({ token: item.ind, reason: `板块加载失败：${item.error || item.res?.error}` })
+                        continue
+                    }
+                    if (item.res?.asof) dates.add(item.res.asof)
+                    for (const r of item.res?.rows || []) {
+                        if (seen.has(r.code)) continue
+                        seen.add(r.code)
+                        candidates.push({
+                            code: r.code, name: r.name, bottom_status: r.bottom_status,
+                            top_status: r.top_status, position: r.position,
+                        })
+                    }
+                }
+            } else {
+                const results = await mapWithConcurrency(selected, 3, async (ind): Promise<{ ind: string; res?: XuEmIndustryStocksResponse; error?: string }> => {
+                    try { return { ind, res: await api.getXuEmIndustryStocks(ind, { top_n: 20 }) } }
+                    catch (e) { return { ind, error: String((e as Error)?.message || e) } }
+                })
+                for (const item of results) {
+                    if (item.error || item.res?.error) {
+                        issues.push({ token: item.ind, reason: `板块加载失败：${item.error || item.res?.error}` })
+                        continue
+                    }
+                    for (const h of [...(item.res?.leaders?.cap_list || []), ...(item.res?.leaders?.volume_list || [])]) {
+                        if (seen.has(h.code) || !h.indicator) continue
+                        seen.add(h.code)
+                        if (h.indicator.asof) dates.add(h.indicator.asof)
+                        candidates.push({
+                            code: h.code, name: h.name, bottom_status: h.indicator.bottom_status,
+                            top_status: h.indicator.top_status, position: h.indicator.position,
+                        })
+                    }
+                }
+            }
+            if (refresh && issues.length) {
+                throw new Error(`${issues[0].token}：${issues[0].reason}`)
+            }
+            const matched = candidates.filter(c => matchesStockFilter(c, filterDunhua, filterStructure, filterPosition))
+            const rows = await fetchStockRows(matched.map(item => ({ ...item, token: item.code })), issues)
+            if (refresh && matched.length && !rows.length) {
+                throw new Error('暂未取得匹配股票的分析结果')
+            }
+            const sortedDates = [...dates].sort()
+            const asof = sortedDates.length <= 2 ? sortedDates.join('、') : `${sortedDates[0]} ~ ${sortedDates[sortedDates.length - 1]}`
+            const meta = {
+                title: `${filterClass === 'sw' ? '申万一级' : '东财二级'} · ${selected.join('、')}`,
+                scanned: candidates.length, matched: rows.length, asof: asof || undefined,
+                note: filterClass === 'sw'
+                    ? `候选池：${selected.length} 个申万一级行业，各自剔除 ST/科创/北交所及小市值/低价后按市值取前 40 只。`
+                    : `候选池：${selected.length} 个东财二级行业，各取沪深主板市值前20 ∪ 成交量前20（动态）。`,
+                conditions: describeStockFilter(filterDunhua, filterStructure, filterPosition),
+            }
+            return { rows, issues, meta }
+        } }, false)
+    }
+
+    const resetStockFilter = () => {
+        ++stockRequest.current
+        stockRead.current = null
+        stockReadPending.current = false
+        setStockRefreshing(false)
+        setStockRefreshError('')
+        setStockUpdatedAt(null)
+        setFilterIndustries([])
+        setFilterDunhua([])
+        setFilterStructure([])
+        setFilterPosition([])
+        setFilterMeta(null)
+        setStockRows([])
+        setStockIssues([])
+        setStockExpanded(new Set())
     }
 
     const changeStockFavorite = async (item: StockFavorite, remove: boolean) => {
+        if (favoriteListBusy.current) return
+        favoriteListBusy.current = true
+        invalidateFavoriteRead()
         setFavoritesLoading(true)
         setFavoritesError('')
         try {
@@ -491,8 +814,10 @@ export default function Xu() {
         } catch (e) {
             setFavoritesError(`收藏保存失败：${String((e as Error)?.message || e)}`)
         } finally {
+            favoriteListBusy.current = false
             setFavoritesLoading(false)
         }
+        void loadFavoriteIndicators()
     }
 
     const renderFavoriteButton = (item: StockFavorite) => {
@@ -508,43 +833,6 @@ export default function Xu() {
                 <Star className={`w-4 h-4 ${exists ? 'fill-current' : ''}`} />
             </button>
         )
-    }
-
-    // ── 我的持仓 ──
-    const parseTokens = (text: string): string[] =>
-        text.split(/[\s,，;；、/|]+/).map(t => t.trim()).filter(Boolean)
-
-    const runPortfolio = async (force = false) => {
-        const tokens = parseTokens(tokensText)
-        if (!tokens.length) { setError('请先输入持仓（名称或代码，可混排）'); return }
-        setPortfolioLoading(true); setError('')
-        try {
-            const res = await api.getXuPortfolio({
-                tokens, asof: portfolioAsof || undefined, fwd_days: portfolioFwd,
-                simulate: portfolioSimulate, force,
-            })
-            setPortfolioItems(res.items || [])
-            setUnresolved(res.unresolved || [])
-        } catch (e) { setError(`持仓分析失败：${String((e as Error)?.message || e)}`) }
-        finally { setPortfolioLoading(false) }
-    }
-
-    const persistTokens = useCallback((text: string) => {
-        const tokens = parseTokens(text)
-        try { localStorage.setItem('xu-portfolio-tokens', JSON.stringify(tokens)) } catch { /* ignore */ }
-        if (saveTimer.current) window.clearTimeout(saveTimer.current)
-        saveTimer.current = window.setTimeout(() => {
-            api.saveXuPortfolio(tokens, false).catch(() => { /* ignore */ })
-        }, 800)
-    }, [])
-
-    const runDigest = async () => {
-        setDigestRunning(true); setError(''); setDigestResult('')
-        try {
-            const res = await api.runXuDigest(portfolioAsof || undefined)
-            setDigestResult(`已生成 ${res.date} 持仓日报：扫描 ${res.scanned} 只 ｜ 趋势 ${res.trend} 只 / 钝化 ${res.dunhua} 只 / 结构 ${res.struct} 只（可在「历史报告」查看）`)
-        } catch (e) { setError(`生成持仓日报失败：${String((e as Error)?.message || e)}`) }
-        finally { setDigestRunning(false) }
     }
 
     // ── 买点扫描 ──
@@ -613,20 +901,52 @@ export default function Xu() {
     const sortOverview = (key: string) =>
         setOverviewSort(prev => ({ key, desc: prev.key === key ? !prev.desc : true }))
 
-    // ── 持仓汇总排序 ──
-    const sortedPortfolio = useMemo(() => sortXuPortfolio(portfolioItems, portfolioSort), [portfolioItems, portfolioSort])
-
-    const sortPortfolio = (key: string) => setPortfolioSort(prev => toggleXuSort(prev, key))
+    const overviewDates = [...new Set(overview?.rows.flatMap(row => row.asof ? [row.asof] : []))].sort()
+    const overviewAsOf = overviewDates.length > 1
+        ? `${overviewDates[0]} ~ ${overviewDates[overviewDates.length - 1]}`
+        : overviewDates[0] || '—'
 
     // ── 渲染 ──
     const renderMarket = () => (
         <div className="space-y-6">
             <div className="flex items-center justify-between">
-                <h2 className="font-semibold text-slate-900 dark:text-slate-100">大盘看板</h2>
-                <button className="btn-secondary text-xs flex items-center gap-1" onClick={() => { void loadMarket(true); void loadOverview(true); void loadSectorLive(true) }}>
-                    <RefreshCw className="w-3.5 h-3.5" /> 刷新
+                <div>
+                    <h2 className="font-semibold text-slate-900 dark:text-slate-100">大盘看板</h2>
+                    <p className="text-xs text-slate-500">指数与板块结构按已收盘日线计算 · 每分钟读取最新缓存</p>
+                </div>
+                <button className="btn-secondary text-xs flex items-center gap-1" disabled={marketLoading || overviewLoading}
+                    onClick={() => { void loadMarket(true); void loadOverview(true); void loadSectorLive(true) }}>
+                    <RefreshCw className={`w-3.5 h-3.5 ${marketLoading || overviewLoading ? 'animate-spin' : ''}`} /> 刷新
                 </button>
             </div>
+            {marketError && <div className="text-xs text-rose-500" role="alert">{marketError}{market && '（保留上次结果）'}</div>}
+            {!!market?.report?.history?.length && <details className="card text-xs text-slate-500">
+                <summary className="cursor-pointer font-medium">
+                    历史日报核对 · {market.report.history.length} 项
+                    <span className="ml-2 text-amber-600">
+                        {market.report.history.filter(i => i.result === '不符').length} 项不符 · {market.report.history.filter(i => i.result === '未核验').length} 项未核验
+                    </span>
+                </summary>
+                <p className="my-3">人工选取原文，逐日截断缓存重算。仓位、条件情景和实际结构分开比对，不计综合准确率。</p>
+                <Table dense head={['日报 / 行', '核对项', '原文片段', '日报口径', '模型或解析', '结果']}>
+                    {market.report.history.map(i => <tr key={`${i.date}:${i.metric}`}>
+                        <td className="p-2 whitespace-nowrap" title={i.file}>{i.date} · {i.line ?? '—'}</td>
+                        <td className="p-2">{i.metric}</td><td className="p-2">{i.quote || '—'}</td>
+                        <td className="p-2">{i.expected}</td><td className="p-2">{i.actual}</td>
+                        <td className={i.result === '不符' ? 'p-2 text-amber-600 font-medium' : 'p-2'}>{i.result}</td>
+                    </tr>)}
+                </Table>
+            </details>}
+            {market?.coordination?.asof && <div className="card text-xs text-slate-500 space-y-2">
+                <strong>六大指数 · {market.coordination.asof} 同日 {market.coordination.available}/6</strong>
+                <div className="grid gap-2 sm:grid-cols-2">
+                    <span>底部结构：{market.coordination.bottom.join('、') || '未见'}</span>
+                    <span>顶部结构：{market.coordination.top.join('、') || '未见'}</span>
+                    <span>底部钝化加 9：{market.coordination.bottom_nine.join('、') || '未见'}</span>
+                    <span>顶部钝化加 9：{market.coordination.top_nine.join('、') || '未见'}</span>
+                </div>
+                <p>以上证为基准；其余五项为深成指、创业板指、沪深300、上证50、中证500。仅统计可用状态，不按票数推算仓位。</p>
+            </div>}
             {marketLoading && !market ? <Spinner text="加载大盘数据..." /> : (
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
                     {(market?.indices || []).map(idx => (
@@ -652,21 +972,27 @@ export default function Xu() {
                                         <span className="text-slate-500 truncate" title={idx.advice}>{idx.advice}</span>
                                     </div>
                                     {idx.level && <div className="text-[11px] text-slate-400">{idx.level}</div>}
+                                    <XuPeriodReview key={idx.asof} code={idx.code} asof={idx.asof} />
                                 </>
                             )}
                         </div>
                     ))}
                     <div className="card space-y-2">
                         <div className="flex items-center gap-2 font-medium text-slate-900 dark:text-slate-100">
-                            <FileText className="w-4 h-4 text-blue-500" /> 徐老师日报仓位
+                            <FileText className="w-4 h-4 text-blue-500" /> 日报原文核对
                         </div>
                         {market?.report?.found ? (
                             <>
                                 <div className="flex items-center gap-2">
-                                    <span className="text-xl font-semibold text-rose-500">{market.report.position || '—'}</span>
+                                    <span className="text-sm font-semibold">{market.report.position ? `原文仓位：${market.report.position}` : '当前仓位未确认'}</span>
                                     <span className="text-xs text-slate-400">{market.report.date}</span>
                                 </div>
                                 {market.report.position_line && <div className="text-[11px] text-slate-500 line-clamp-2">{market.report.position_line}</div>}
+                                <div className="text-xs text-slate-500">仅比对同日明确日线表述，需复核上下文；不代入推演。</div>
+                                {market.report.comparisons?.length ? market.report.comparisons.map((c, i) =>
+                                    <p key={i} className={`text-xs ${c.result === '相符' ? 'text-emerald-600' : 'text-amber-600'}`}>
+                                        第 {c.line} 行 · {c.text}：{c.result}
+                                    </p>) : <p className="text-xs text-slate-400">无明确可比日线表述</p>}
                                 <ul className="text-[11px] text-slate-500 dark:text-slate-400 space-y-0.5 list-disc pl-4">
                                     {(market.report.key_lines || []).slice(0, 3).map((l, i) => <li key={i} className="line-clamp-2">{l}</li>)}
                                 </ul>
@@ -686,17 +1012,18 @@ export default function Xu() {
                     <div>
                         <h3 className="font-medium text-slate-900 dark:text-slate-100">板块概览（东财二级行业 · 板块自身数据）</h3>
                         <div className="text-xs text-slate-400">
-                            点击行业行查看该行业持仓；涨跌幅按交易日计算 · 数据日 {overview?.date || '—'}
+                            点击行业行查看精选股 · 行情快照日 {overview?.date || '—'} · 结构日 {overviewAsOf}
                             {' · '}实时涨幅：
                             {sectorLive?.updated
                                 ? `${sectorLive.source || '实时行情'} ${sectorLive.updated}（每30秒刷新）`
                                 : sectorLiveLoading ? '加载中…' : '—'}
                         </div>
+                        {overviewError && <div className="text-xs text-rose-500" role="alert">{overviewError}{overview && '（保留上次结果）'}</div>}
                         {sectorLiveError && <div className="text-xs text-rose-500" role="alert">{sectorLiveError}</div>}
                     </div>
                     <div className="text-right">
                         <div className="text-xs text-slate-400">点击表头排序，再点切换升/降序</div>
-                        <div className="text-xs text-slate-400">{overview?.updated}</div>
+                        {overview?.updated && <div className="text-xs text-slate-400">缓存更新 {overview.updated}</div>}
                     </div>
                 </div>
                 {overviewLoading && !overview ? <Spinner text="合成板块等权指数（首次较慢，约 1-3 分钟）..." /> : (
@@ -713,6 +1040,7 @@ export default function Xu() {
                     ]}>
                         {sortedOverview.length === 0 ? emptyRow() : sortedOverview.map(row => (
                             <tr key={row.industry} onClick={() => void openEmIndustry(row.industry)}
+                                title={row.asof ? `结构日 ${row.asof}` : row.error}
                                 className={`cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40 ${emIndustry === row.industry ? 'bg-blue-50/60 dark:bg-blue-900/10' : ''}`}>
                                 <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">
                                     <button type="button" className={`hover:text-blue-500 ${emIndustry === row.industry ? 'text-blue-500' : ''}`}>
@@ -761,21 +1089,21 @@ export default function Xu() {
                 <div ref={emPanelRef} className="card space-y-3 scroll-mt-4">
                     <div className="flex items-start justify-between gap-2">
                         <div>
-                            <h3 className="font-medium text-slate-900 dark:text-slate-100">「{emIndustry}」行业龙头前20 + 成交量前20（动态）</h3>
+                            <h3 className="font-medium text-slate-900 dark:text-slate-100">「{emIndustry}」行业市值前20 + 成交量前20（动态）</h3>
                             <div className="text-xs text-slate-400">
                                 该行业沪深主板 {emStocks?.main_board_count ?? 0} 只 · 其中你的持仓 {emStocks?.holdings_count ?? 0} 只 · 数据日 {emStocks?.date || '—'} · 榜单按行业沪深主板排名，带「持仓」标记的为你的持仓 · 点击股票查看蜡烛图
                             </div>
                             {favoritesError && <div className="text-xs text-rose-500" role="alert">{favoritesError}</div>}
                             {emStocks?.leaders?.cap && (
                                 <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                                    市值龙头：
+                                    市值第一：
                                     <button type="button" className="font-medium text-amber-600 dark:text-amber-400 hover:underline"
                                         onClick={() => setCandleTarget(emStocks.leaders!.cap!)}>{emStocks.leaders.cap.name}</button>
                                     <span className="text-slate-400">（总市值 {fmt(emStocks.leaders.cap.mktcap)} 亿 · 沪深主板第1）</span>
                                     {emStocks.leaders.volume && (
                                         <>
                                             <span className="mx-2 text-slate-300">|</span>
-                                            量能龙头：
+                                            成交量第一：
                                             <button type="button" className="font-medium text-sky-600 dark:text-sky-400 hover:underline"
                                                 onClick={() => setCandleTarget(emStocks.leaders!.volume!)}>{emStocks.leaders.volume.name}</button>
                                             <span className="text-slate-400">（成交量 {fmt(emStocks.leaders.volume.volume, 0)} 手 · 沪深主板第1）</span>
@@ -793,15 +1121,15 @@ export default function Xu() {
                                 {emStocks?.limit_up?.date ? ` · 统计日 ${emStocks.limit_up.date}` : ''}
                             </div>
                             <div className="text-[11px] text-slate-400">
-                                最近一次涨停统计，交易日16:30更新，非实时；结构指标按各自的指标日计算。
+                                最近一次涨停统计，交易日08:00–20:00每10分钟更新；结构指标按各自的指标日计算。
                             </div>
                             {emStocks?.limit_up?.error ? (
                                 <div className="text-xs text-slate-400">{emStocks.limit_up.error}</div>
                             ) : (
                                 <Table dense head={['代码', '名称', '统计价', '涨幅%', '连板', '首封', '封单(万)', '炸板次数', '指标日',
-                                    '指标现价', '底部', '顶部', '趋势', '仓位', '九转', '路径', '建议', '量比', 'DIF', '纠错线', '级别']}>
+                                    '复权收盘', '底部', '顶部', '趋势', '模型基准', '九转', '路径', '观察', '5/20均量比', 'DIF', '纠错线', '30日%', '60日%', '120日%', '级别']}>
                                     {(!emStocks?.limit_up?.items.length) ? (
-                                        <tr><td colSpan={21} className="px-2 py-4 text-center text-slate-400 text-xs">该统计日此行业暂无主板持仓涨停</td></tr>
+                                        <tr><td colSpan={24} className="px-2 py-4 text-center text-slate-400 text-xs">该统计日此行业暂无主板持仓涨停</td></tr>
                                     ) : emStocks.limit_up.items.map(h => (
                                         <tr key={h.code} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
                                             onClick={() => setCandleTarget({ code: h.code, name: h.name })}>
@@ -845,9 +1173,9 @@ export default function Xu() {
                                         </div>
                                     )}
                                     <Table dense head={['代码', '名称', ...emStocks.volume_streak.dates.map(d => `${d.slice(5)}排名`),
-                                        '末日成交量(手)', '指标日', '指标现价', '底部', '顶部', '趋势', '仓位', '九转', '路径', '建议', '量比', 'DIF', '纠错线', '级别']}>
+                                        '末日成交量(手)', '指标日', '复权收盘', '底部', '顶部', '趋势', '模型基准', '九转', '路径', '观察', '5/20均量比', 'DIF', '纠错线', '30日%', '60日%', '120日%', '级别']}>
                                         {emStocks.volume_streak.items.length === 0 ? (
-                                            <tr><td colSpan={emStocks.volume_streak.dates.length + 16} className="px-2 py-4 text-center text-slate-400 text-xs">
+                                            <tr><td colSpan={emStocks.volume_streak.dates.length + 19} className="px-2 py-4 text-center text-slate-400 text-xs">
                                                 {emStocks.volume_streak.warning ? '暂无可确定符合条件的股票' : '该行业暂无连续5个交易日成交量前10的主板持仓'}
                                             </td></tr>
                                         ) : emStocks.volume_streak.items.map(h => (
@@ -875,7 +1203,7 @@ export default function Xu() {
                                 </>
                             )}
                             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                                自选股池 · 前一交易日成交量前20（沪深主板持仓）{emPool?.date ? `（${emPool.date}）` : ''}
+                                自选股池 · 前一交易日成交量前20（沪深主板）{emPool?.date ? `（${emPool.date}）` : ''}
                             </div>
                             {emPool?.error ? (
                                 <div className="text-xs text-slate-400">{emPool.error}</div>
@@ -891,7 +1219,7 @@ export default function Xu() {
                                             <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">
                                                 <button type="button" className="hover:text-blue-500"
                                                     onClick={e => { e.stopPropagation(); setCandleTarget({ code: p.code, name: p.name }) }}>{p.name}</button>
-                                                <LeaderTag rankCap={p.rank_cap} rankVol={p.rank_vol} volText="昨日量能龙头" />
+                                                <LeaderTag rankCap={p.rank_cap} rankVol={p.rank_vol} volText="昨日成交量第一" />
                                             </td>
                                             <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(p.volume, 0)}</td>
                                             <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(p.amount_wan, 0)}</td>
@@ -908,16 +1236,16 @@ export default function Xu() {
                                 </div>
                             )}
                             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                                行业龙头 · 沪深主板市值前20（{emStocks?.leaders?.cap_list?.length ?? 0} 只）
+                                沪深主板市值前20（{emStocks?.leaders?.cap_list?.length ?? 0} 只）
                             </div>
                             {(emStocks?.main_board_count ?? 0) > 0 && (emStocks?.leaders?.cap_list?.length ?? 0) < 20 && (
                                 <div className="text-[11px] text-amber-600 dark:text-amber-400">
                                     该行业沪深主板仅有 {emStocks?.main_board_count} 只股票，已全部列出，无法凑满20只。
                                 </div>
                             )}
-                            <Table dense head={['收藏', '排名', '代码', '名称', '板块', '总市值(亿)', '成交量(手)', '换手率%', '涨跌幅%', '现价', '底部', '顶部', '趋势', '仓位', '九转', '路径', '建议', '量比', 'DIF', '纠错线', '级别']}>
+                            <Table dense head={['收藏', '排名', '代码', '名称', '板块', '总市值(亿)', '成交量(手)', '换手率%', '涨跌幅%', '复权收盘', '底部', '顶部', '趋势', '模型基准', '九转', '路径', '观察', '5/20均量比', 'DIF', '纠错线', '30日%', '60日%', '120日%', '级别']}>
                                 {(!emStocks?.leaders?.cap_list?.length) ? (
-                                    <tr><td colSpan={21} className="px-2 py-4 text-center text-slate-400 text-xs">该行业暂无沪深主板持仓</td></tr>
+                                    <tr><td colSpan={24} className="px-2 py-4 text-center text-slate-400 text-xs">该行业暂无沪深主板持仓</td></tr>
                                 ) : emStocks.leaders.cap_list.map(h => (
                                     <tr key={h.code} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
                                         onClick={() => setCandleTarget({ code: h.code, name: h.name })}>
@@ -948,9 +1276,9 @@ export default function Xu() {
                                     该行业沪深主板仅有 {emStocks?.main_board_count} 只股票，已全部列出，无法凑满20只。
                                 </div>
                             )}
-                            <Table dense head={['收藏', '排名', '代码', '名称', '板块', '成交量(手)', '成交额(万)', '总市值(亿)', '换手率%', '涨跌幅%', '现价', '底部', '顶部', '趋势', '仓位', '九转', '路径', '建议', '量比', 'DIF', '纠错线', '级别']}>
+                            <Table dense head={['收藏', '排名', '代码', '名称', '板块', '成交量(手)', '成交额(万)', '总市值(亿)', '换手率%', '涨跌幅%', '复权收盘', '底部', '顶部', '趋势', '模型基准', '九转', '路径', '观察', '5/20均量比', 'DIF', '纠错线', '30日%', '60日%', '120日%', '级别']}>
                                 {(!emStocks?.leaders?.volume_list?.length) ? (
-                                    <tr><td colSpan={22} className="px-2 py-4 text-center text-slate-400 text-xs">该行业暂无沪深主板持仓</td></tr>
+                                    <tr><td colSpan={25} className="px-2 py-4 text-center text-slate-400 text-xs">该行业暂无沪深主板持仓</td></tr>
                                 ) : emStocks.leaders.volume_list.map(h => (
                                     <tr key={h.code} className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
                                         onClick={() => setCandleTarget({ code: h.code, name: h.name })}>
@@ -981,152 +1309,21 @@ export default function Xu() {
         </div>
     )
 
-    const renderSectorRow = (row: XuSectorRow) => (
-        <tr key={row.code} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-            <td className="px-2 py-1.5 font-mono text-slate-500">{row.code}</td>
-            <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">{row.name}</td>
-            <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(row.close)}</td>
-            <td className={`px-2 py-1.5 ${(row.pct || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{fmtPct(row.pct)}</td>
-            <td className="px-2 py-1.5"><StatusBadge status={row.bottom_status} /></td>
-            <td className="px-2 py-1.5"><StatusBadge status={row.top_status} /></td>
-            <td className="px-2 py-1.5"><PathBadge path={row.active_path} /></td>
-            <td className="px-2 py-1.5 text-[11px] text-slate-500 whitespace-nowrap">{row.trend_state}</td>
-            <td className="px-2 py-1.5"><PositionBadge position={row.position} /></td>
-            <td className="px-2 py-1.5 text-slate-500">{row.td_text}</td>
-            <td className="px-2 py-1.5 text-slate-500">{fmt(row.correction_line)}</td>
-            <td className="px-2 py-1.5 text-slate-400 text-[11px] max-w-[180px] truncate" title={row.level}>{row.level || '—'}</td>
-            <td className="px-2 py-1.5"><AdviceCell text={row.advice} detail={row.verdict} /></td>
-            {sectorFwd > 0 && <td className="px-2 py-1.5 text-slate-500" title={row.fwd_detail}>{row.fwd_text || '—'}</td>}
-            {sectorSimulate && <SimulationCell {...row} />}
-        </tr>
-    )
-
-    const renderSector = () => (
-        <div className="space-y-6">
-            <div className="card space-y-3">
-                <div className="flex flex-wrap items-end gap-3">
-                    <div>
-                        <label className="block text-xs text-slate-500 mb-1">行业</label>
-                        <select className="input h-9 min-w-[140px]" value={industry} onChange={e => setIndustry(e.target.value)}>
-                            {industries.map(ind => <option key={ind} value={ind}>{ind}</option>)}
-                        </select>
-                    </div>
-                    <div>
-                        <label className="block text-xs text-slate-500 mb-1">每行业取前 N（市值）</label>
-                        <input type="number" min={5} max={200} className="input h-9 w-24" value={sectorTopN} onChange={e => setSectorTopN(Number(e.target.value) || 40)} />
-                    </div>
-                    <div>
-                        <label className="block text-xs text-slate-500 mb-1">回测截止日</label>
-                        <input type="date" className="input h-9" value={sectorAsof} onChange={e => setSectorAsof(e.target.value)} />
-                    </div>
-                    <div>
-                        <label className="block text-xs text-slate-500 mb-1">回测观察</label>
-                        <select className="input h-9" value={sectorFwd} onChange={e => setSectorFwd(Number(e.target.value))}>
-                            {FWD_OPTIONS.map(n => <option key={n} value={n}>{n === 0 ? '关闭' : `截止日后 ${n} 日`}</option>)}
-                        </select>
-                    </div>
-                    <label className="flex items-center gap-1.5 text-xs text-slate-500 h-9">
-                        <input type="checkbox" checked={sectorSimulate} onChange={e => setSectorSimulate(e.target.checked)} />
-                        日线规则模拟
-                    </label>
-                    <button className="btn-primary h-9 flex items-center gap-1.5 text-sm" disabled={sectorLoading || !industry} onClick={() => void runSectorScan(false)}>
-                        {sectorLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />} 扫描
-                    </button>
-                    <button className="btn-secondary h-9 text-sm flex items-center gap-1" disabled={sectorLoading || !industry} onClick={() => void runSectorScan(true)}>
-                        <RefreshCw className="w-3.5 h-3.5" /> 强制刷新
-                    </button>
-                </div>
-                {sectorAsof && <div className="text-xs text-slate-400">回测口径：K线截断到截止日再跑全套分析；成分股与市值排名仍用当前快照。</div>}
-                {sectorSimulate && <SimulationNote />}
-            </div>
-
-            {sectorLoading && <Spinner text="扫描中（首次需拉取成分股K线，可能 1-3 分钟）..." />}
-            {sectorScan && !sectorScan.error && (
-                <>
-                    <div className="flex flex-wrap gap-2 text-xs">
-                        {Object.entries(sectorScan.stats || {}).map(([k, v]) => (
-                            <span key={k} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800">
-                                <StatusBadge status={k} /> <span className="text-slate-600 dark:text-slate-300">{v} 只</span>
-                            </span>
-                        ))}
-                        <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-500">
-                            成分 {sectorScan.members} · 分析 {sectorScan.count} · asof {sectorScan.asof}
-                        </span>
-                    </div>
-
-                    {sectorCurve && !sectorCurve.error && (
-                        <div className="card space-y-2">
-                            <div className="flex items-center justify-between">
-                                <h3 className="font-medium text-slate-900 dark:text-slate-100">{sectorScan.industry} · 板块等权曲线</h3>
-                                <div className="flex items-center gap-3 text-xs">
-                                    <span className="text-slate-500">{sectorCurve.trend_text}</span>
-                                    <PositionBadge position={sectorCurve.position} />
-                                    <StatusBadge status={sectorCurve.bottom_status} />
-                                    <span className="text-slate-400">成分 {sectorCurve.members} · 广度 {sectorCurve.breadth == null ? '—' : `${sectorCurve.breadth}%`}</span>
-                                </div>
-                            </div>
-                            <MiniCurve points={sectorCurve.curve as unknown as Array<Record<string, unknown>>} />
-                            <div className="flex gap-4 text-[11px] text-slate-400">
-                                <span><span className="inline-block w-3 h-0.5 bg-rose-500 align-middle" /> 板块指数</span>
-                                <span><span className="inline-block w-3 h-0.5 bg-amber-500 align-middle" /> MA20</span>
-                                <span><span className="inline-block w-3 h-0.5 bg-sky-400 align-middle" /> MA60</span>
-                                <span className="text-slate-500">{sectorCurve.advice}</span>
-                            </div>
-                        </div>
-                    )}
-
-                    <div className="card space-y-3">
-                        <h3 className="font-medium text-slate-900 dark:text-slate-100">成分股结构明细（{sectorScan.count} 只）</h3>
-                        <Table dense head={['代码', '名称', '现价', '涨跌%', '底部', '顶部', '路径', '趋势', '仓位', '九转', '纠错线', '级别', '建议',
-                            ...(sectorFwd > 0 ? [`回测${sectorFwd}日`] : []), ...(sectorSimulate ? ['模拟对照'] : [])]}>
-                            {sectorScan.rows.length === 0 ? emptyRow() : sectorScan.rows.map(renderSectorRow)}
-                        </Table>
-                    </div>
-
-                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                        <div className="card space-y-2">
-                            <h3 className="font-medium text-rose-500 text-sm">第一梯队 · 底部结构（{sectorScan.first_tier.length}）</h3>
-                            <div className="flex flex-wrap gap-2">
-                                {sectorScan.first_tier.slice(0, 40).map(r => (
-                                    <span key={r.code} className="text-xs px-2 py-1 rounded-lg bg-rose-500/10 text-rose-500 cursor-pointer"
-                                        onClick={() => openStock(r.code)}>
-                                        {r.name} <span className="opacity-70">{r.bottom_status === '100' ? '100%' : '70%'}</span>
-                                    </span>
-                                ))}
-                                {sectorScan.first_tier.length === 0 && <span className="text-xs text-slate-400">暂无</span>}
-                            </div>
-                        </div>
-                        <div className="card space-y-2">
-                            <h3 className="font-medium text-violet-500 text-sm">第二梯队 · 底部钝化（{sectorScan.second_tier.length}）</h3>
-                            <div className="flex flex-wrap gap-2">
-                                {sectorScan.second_tier.slice(0, 40).map(r => (
-                                    <span key={r.code} className="text-xs px-2 py-1 rounded-lg bg-violet-500/10 text-violet-500 cursor-pointer"
-                                        onClick={() => openStock(r.code)}>
-                                        {r.name}
-                                    </span>
-                                ))}
-                                {sectorScan.second_tier.length === 0 && <span className="text-xs text-slate-400">暂无</span>}
-                            </div>
-                        </div>
-                    </div>
-                </>
-            )}
-            {sectorScan?.error && <ErrorBox text={sectorScan.error} />}
-        </div>
-    )
-
-    const StructCard = ({ title, s }: { title: string; s?: XuStockResponse['bottom'] }) => {
+    const StructCard = ({ title, s, bare = false }: { title: string; s?: XuStockResponse['bottom']; bare?: boolean }) => {
         if (!s) return null
         return (
-            <div className="card space-y-2">
+            <div className={bare ? 'space-y-2 text-xs min-w-0' : 'card space-y-2'}>
                 <div className="flex items-center gap-2">
                     <span className="font-medium text-slate-900 dark:text-slate-100 text-sm">{title}</span>
-                    <StatusBadge status={s.status} />
+                    <StatusBadge status={s.corrected ? (s.rev_corrected ? 'dunhua' : 'corrected') : s.status} />
+                    {s.event && <span className="text-xs text-sky-600">本期{s.event}</span>}
+                    {!s.corrected && s.age_bars && <span className="text-xs text-slate-500">转折后第 {s.age_bars} 根</span>}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400">{s.label}</div>
                 <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
                     <div className="text-slate-400">失效线(DIF)</div><div className="text-slate-600 dark:text-slate-300">{fmt(s.fail_line, 3)}</div>
-                    <div className="text-slate-400">纠错标准</div><div className="text-slate-600 dark:text-slate-300">{s.status === '70' ? 'DIF 反向转折' : fmt(s.correction_line)}</div>
+                    <div className="text-slate-400">钝化起点</div><div>{s.dunhua_date || '—'}</div>
+                    <div className="text-slate-400">纠错标准</div><div className="text-slate-600 dark:text-slate-300">{s.corrected ? '原结构已纠错' : s.status === '70' ? 'DIF 反向转折' : fmt(s.correction_line)}</div>
                     <div className="text-slate-400">级别</div><div className="text-slate-600 dark:text-slate-300">{s.level || '—'}</div>
                     <div className="text-slate-400">DIF 转折</div><div className="text-slate-600 dark:text-slate-300">{s.turned ? (s.turn_date || '是') : '否'}</div>
                     <div className="text-slate-400">金叉/死叉</div><div className="text-slate-600 dark:text-slate-300">{s.golden ? (s.golden_date || '是') : '否'}</div>
@@ -1136,7 +1333,9 @@ export default function Xu() {
                 </div>
                 {s.ref && (
                     <div className="text-[11px] text-slate-400 border-t border-slate-100 dark:border-slate-800 pt-2">
-                        参照段：{s.ref.seg_start} ~ {s.ref.seg_end}（收盘极值 {fmt(s.ref.ext_close)} / 对应 DIF {fmt(s.ref.ext_dif, 3)}）
+                        {s.ref.distance === 2 ? '隔峰' : '邻峰'}：{s.ref.seg_start} ~ {s.ref.seg_end}
+                        <p>收盘极值 {fmt(s.ref.ext_close)} · {s.ref.ext_date}</p>
+                        <p>DIF 极值 {fmt(s.ref.ext_dif, 3)} · {s.ref.dif_date}</p>
                     </div>
                 )}
                 {s.floor && (
@@ -1154,6 +1353,7 @@ export default function Xu() {
     }
 
     const groupedStockFavorites = useMemo(() => groupXuFavorites(stockFavorites), [stockFavorites])
+    const groupedHoldings = useMemo(() => groupXuFavorites(holdings), [holdings])
 
     const copyFavoriteNames = async () => {
         const names = favoriteNamesText(groupedStockFavorites.flatMap(group => group.items))
@@ -1167,13 +1367,27 @@ export default function Xu() {
         window.setTimeout(() => setFavoriteCopyStatus('idle'), 2000)
     }
 
-    const renderStock = () => (
-        <div className="grid grid-cols-1 md:grid-cols-[230px_minmax(0,1fr)] gap-4 items-start">
-            <aside className="card space-y-3 md:sticky md:top-4" aria-label="收藏的个股">
+    const renderStock = () => {
+        const stockRowCodes = new Set(stockRows.map(row => row.data.code))
+        const favoriteDates = [...new Set(stockFavorites.flatMap(({ code }) => {
+            const date = favoriteSnapshot?.items[code]?.asof
+            return date ? [date] : []
+        }))].sort()
+        const favoriteQuoteTimes = stockFavorites.flatMap(({ code }) => {
+            const time = favoriteSnapshot?.quotes?.[code]?.time
+            return time ? [time] : []
+        }).sort()
+        return (
+        <div className="grid grid-cols-1 xl:grid-cols-[360px_minmax(0,1fr)_260px] gap-4 items-start">
+            <aside className="card space-y-3 xl:sticky xl:top-4" aria-label="收藏的个股">
                 <div className="flex items-center justify-between gap-2">
                     <h3 className="font-medium text-slate-900 dark:text-slate-100">收藏的个股</h3>
                     <div className="flex items-center gap-2">
                         <span className="text-xs text-slate-400">{stockFavorites.length} 只</span>
+                        <button type="button" className="text-xs text-blue-500 hover:underline disabled:text-slate-400"
+                            disabled={favoriteReadLoading || favoritesLoading} onClick={() => void loadFavoriteIndicators(true)}>
+                            {favoriteReadLoading ? '刷新中…' : '刷新收藏'}
+                        </button>
                         <button type="button" className="text-xs text-blue-500 hover:underline disabled:text-slate-400 disabled:no-underline disabled:cursor-not-allowed"
                             title="复制全部收藏股票名称（每行一个）"
                             disabled={!stockFavorites.length || favoritesLoading}
@@ -1182,7 +1396,17 @@ export default function Xu() {
                         </button>
                     </div>
                 </div>
-                <p className="text-xs text-slate-400">点击股票重新分析</p>
+                <div className="space-y-0.5 text-xs text-slate-500">
+                    <p>底部、仓位、九转按已收盘日线计算。{favoriteDates.length > 0 && ` 指标日 ${favoriteDates.join(' / ')}`}</p>
+                    <p>
+                        {favoriteSnapshot?.updated ? `同步于 ${favoriteSnapshot.updated}` : '收藏报价每 15 秒读取'}
+                        {favoriteQuoteTimes.length > 0 && ` · 涨跌幅 ${favoriteQuoteTimes.length}/${stockFavorites.length}`}
+                    </p>
+                    {favoriteQuoteTimes.length > 0 && <p>{favoriteSnapshot?.quote_source}最新报价 {favoriteQuoteTimes[favoriteQuoteTimes.length - 1]}</p>}
+                    {!favoriteQuoteTimes.length && favoriteSnapshot?.quotes && stockFavorites.length > 0 && <p>当前暂无可用报价</p>}
+                    {favoriteReadError && <p className="text-rose-500" role="alert">{favoriteReadError}{favoriteSnapshot && '（保留上次数据）'}</p>}
+                </div>
+                <p className="text-xs text-slate-400">点击股票重新分析 · 右键可加入我的持仓</p>
                 {favoritesError && <div className="text-sm text-rose-500" role="alert">
                     {favoritesError} <button type="button" className="underline" onClick={() => void loadStockFavorites()}>重试</button>
                 </div>}
@@ -1191,27 +1415,386 @@ export default function Xu() {
                 ) : !favoritesError && stockFavorites.length === 0 ? (
                     <p className="text-sm text-slate-400">暂无收藏，搜索个股后点击「收藏」添加。</p>
                 ) : (
-                    <div className="max-h-64 md:max-h-[70vh] overflow-y-auto space-y-3">
+                    <div className="max-h-64 md:max-h-[70vh] overflow-y-auto space-y-2">
                         {groupedStockFavorites.map(group => (
                             <section key={group.industry} aria-label={`${group.industry}行业收藏`}>
-                                <div className="flex items-center justify-between gap-2 px-2 py-1 mb-1 rounded bg-slate-100/70 dark:bg-slate-800/70 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                <div className="flex items-center justify-between gap-2 px-2 py-0.5 mb-0.5 rounded bg-slate-100/70 dark:bg-slate-800/70 text-[10px] font-medium text-slate-500 dark:text-slate-400">
                                     <span className="truncate" title={group.industry}>{group.industry}</span>
                                     <span className="shrink-0">{group.items.length} 只</span>
                                 </div>
-                                <ul className="space-y-1">
-                                    {group.items.map(item => (
-                                        <li key={item.code} className={`flex items-center rounded-lg ${stock?.code === item.code ? 'bg-blue-500/10' : 'hover:bg-slate-100 dark:hover:bg-slate-800/60'}`}>
-                                            <button type="button" className="flex-1 min-w-0 px-3 py-2 text-left text-sm text-slate-700 dark:text-slate-200 hover:text-blue-500"
-                                                aria-current={stock?.code === item.code ? 'true' : undefined}
-                                                onClick={() => openStock(item.code)}>
-                                                <span className="block truncate font-medium">{item.name}</span>
-                                                <span className="block font-mono text-xs text-slate-400">{item.code}</span>
+                                <ul className="space-y-0.5">
+                                    {group.items.map(item => {
+                                        const ind = favoriteSnapshot?.items[item.code]
+                                        const quote = favoriteSnapshot?.quotes?.[item.code]
+                                        return (
+                                            <li key={item.code} className={`flex items-center gap-1 rounded-md ${stockRowCodes.has(item.code) ? 'bg-blue-500/10' : 'hover:bg-slate-100 dark:hover:bg-slate-800/60'}`}
+                                                onContextMenu={e => { e.preventDefault(); e.stopPropagation(); setFavoriteMenu({ x: e.clientX, y: e.clientY, item }) }}>
+                                                <button type="button" className="flex-1 min-w-0 px-2 py-1 text-left text-xs text-slate-700 dark:text-slate-200 hover:text-blue-500"
+                                                    aria-current={stockRowCodes.has(item.code) ? 'true' : undefined}
+                                                    onClick={() => openStock(item.code)}>
+                                                    <span className="flex items-baseline gap-1.5">
+                                                        <span className="truncate font-medium">{item.name}</span>
+                                                        <span className="shrink-0 font-mono text-[10px] text-slate-400">{item.code}</span>
+                                                    </span>
+                                                </button>
+                                                <span className={`shrink-0 px-0.5 text-[10px] tabular-nums ${quote ? quote.pct > 0 ? 'text-rose-500' : quote.pct < 0 ? 'text-emerald-500' : 'text-slate-500' : 'text-slate-400'}`}
+                                                    title={quote ? `${favoriteSnapshot?.quote_source || '行情'} ${quote.time} · 价格 ${fmt(quote.price)} 元` : '暂无报价'}>
+                                                    {fmtPct(quote?.pct)}
+                                                </span>
+                                                {ind ? (
+                                                    <span className="flex shrink-0 items-center gap-1" title={ind.asof ? `指标日 ${ind.asof}` : '徐氏指标'}>
+                                                        <StatusBadge status={ind.bottom_status} compact />
+                                                        <PositionBadge position={ind.position} compact />
+                                                        <span className="whitespace-nowrap text-[10px] text-violet-600 dark:text-violet-400" title={`九转 ${ind.td_text || '—'}`}>
+                                                            九转 {ind.td_text && ind.td_text !== '—' ? ind.td_text : '—'}
+                                                        </span>
+                                                    </span>
+                                                ) : favoriteSnapshot && <span className="shrink-0 text-[10px] text-slate-400">指标缺失</span>}
+                                                <button type="button" className="p-1 text-slate-400 hover:text-rose-500"
+                                                    aria-label={`取消收藏${item.name} ${item.code}`}
+                                                    disabled={favoritesLoading || !!favoritesError}
+                                                    onClick={() => void changeStockFavorite(item, true)}>
+                                                    <X className="w-3 h-3" />
+                                                </button>
+                                            </li>
+                                        )
+                                    })}
+                                </ul>
+                            </section>
+                        ))}
+                    </div>
+                )}
+            </aside>
+
+            <div className="min-w-0 space-y-6">
+            <div className="card space-y-3">
+                <form className="flex flex-wrap items-center gap-3" onSubmit={e => { e.preventDefault(); void runStockQuery() }}>
+                    <div className="relative flex-1 min-w-[220px]">
+                        <Search aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                        <input className="input pl-9 h-10 w-full" aria-label="股票名称或代码，可输入多个" autoComplete="off"
+                            placeholder="输入一个或多个名称/代码，用空格、逗号、顿号或换行分隔（如 比亚迪 002594.SZ、贵州茅台）"
+                            value={stockInput} disabled={stockLoading} onChange={e => {
+                                setStockInput(e.target.value)
+                                setError('')
+                            }} />
+                    </div>
+                    <button type="submit" className="btn-primary h-10 px-5 flex items-center gap-1.5" disabled={stockLoading || !parseStockTokens(stockInput).length}>
+                        {stockLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />} 查询分析
+                    </button>
+                    <button type="button" className="btn-secondary h-10 flex items-center gap-1.5"
+                        disabled={stockLoading || stockRefreshing} onClick={() => refreshStockPage(true)}>
+                        <RefreshCw className={`w-4 h-4 ${stockRefreshing ? 'animate-spin' : ''}`} /> 刷新数据
+                    </button>
+                </form>
+                <div className="text-xs text-slate-400">支持多个股票名称和代码混排，空格、中英文逗号、分号、顿号、斜杠、竖线、加号、括号或换行均可分隔。分析采用已收盘前复权日线（上海时间 15:05 后纳入当日），行情图不复权。个股通道基准不决定组合总仓位。</div>
+                <p className="text-xs text-slate-500">
+                    收藏报价每 15 秒读取；个股查询和展开行情每分钟更新，板块筛选每 10 分钟重查。报价时间以行情源返回为准。
+                    {stockUpdatedAt !== null && ` 结果读取于 ${new Date(stockUpdatedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间）`}
+                </p>
+                {stockRefreshError && <p className="text-xs text-rose-500" role="alert">{stockRefreshError}{stockUpdatedAt !== null && '（保留上次结果）'}</p>}
+            </div>
+
+            <div className="card space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-medium text-slate-900 dark:text-slate-100">按板块与条件筛选</h3>
+                    <span className="text-xs text-slate-400">可多选；同一组内为「或」，不同组之间同时满足；不选表示不限</span>
+                </div>
+                <div className="space-y-2 text-xs">
+                    <div className="flex items-start gap-2">
+                        <span className="w-16 shrink-0 pt-1 text-slate-400">板块分类</span>
+                        <div className="flex flex-wrap gap-1.5">
+                            <FilterChip active={filterClass === 'sw'} onClick={() => { setFilterClass('sw'); setFilterIndustries([]) }}>申万一级</FilterChip>
+                            <FilterChip active={filterClass === 'em'} onClick={() => { setFilterClass('em'); setFilterIndustries([]) }}>东财二级</FilterChip>
+                        </div>
+                    </div>
+                    <div className="flex items-start gap-2">
+                        <span className="w-16 shrink-0 pt-1 text-slate-400">板块{filterIndustries.length ? `（${filterIndustries.length}）` : ''}</span>
+                        <div className="flex max-h-32 min-w-0 flex-1 flex-wrap gap-1.5 overflow-y-auto">
+                            {(filterClass === 'sw' ? industries : emIndustries).map(ind => (
+                                <FilterChip key={ind} active={filterIndustries.includes(ind)}
+                                    onClick={() => setFilterIndustries(prev => toggleFilterOption(prev, ind))}>{ind}</FilterChip>
+                            ))}
+                            {(filterClass === 'sw' ? industries : emIndustries).length === 0 && <span className="text-slate-400">行业列表加载中…</span>}
+                        </div>
+                    </div>
+                    <div className="flex items-start gap-2">
+                        <span className="w-16 shrink-0 pt-1 text-slate-400">钝化</span>
+                        <div className="flex flex-wrap gap-1.5">
+                            <FilterChip active={filterDunhua.includes('bottom')} onClick={() => setFilterDunhua(prev => toggleFilterOption(prev, 'bottom'))}>底部钝化</FilterChip>
+                            <FilterChip active={filterDunhua.includes('top')} onClick={() => setFilterDunhua(prev => toggleFilterOption(prev, 'top'))}>顶部钝化</FilterChip>
+                        </div>
+                    </div>
+                    <div className="flex items-start gap-2">
+                        <span className="w-16 shrink-0 pt-1 text-slate-400">结构</span>
+                        <div className="flex flex-wrap gap-1.5">
+                            {([
+                                ['bottom', '底部结构（70%/100%）'], ['top', '顶部结构（70%/100%）'],
+                                ['bottom70', '底部结构70%'], ['bottom100', '底部结构100%'],
+                                ['top70', '顶部结构70%'], ['top100', '顶部结构100%'],
+                            ] as Array<[StructureFilter, string]>).map(([value, label]) => (
+                                <FilterChip key={value} active={filterStructure.includes(value)}
+                                    onClick={() => setFilterStructure(prev => toggleFilterOption(prev, value))}>{label}</FilterChip>
+                            ))}
+                        </div>
+                    </div>
+                    <div className="flex items-start gap-2">
+                        <span className="w-16 shrink-0 pt-1 text-slate-400">模型仓位</span>
+                        <div className="flex flex-wrap gap-1.5">
+                            {(['满仓', '6成', '4成', '空仓'] as PositionFilter[]).map(value => (
+                                <FilterChip key={value} active={filterPosition.includes(value)}
+                                    onClick={() => setFilterPosition(prev => toggleFilterOption(prev, value))}>{value}</FilterChip>
+                            ))}
+                        </div>
+                    </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" className="btn-primary h-9 px-4 text-sm flex items-center gap-1.5"
+                        disabled={stockLoading || !filterIndustries.length} onClick={() => void runStockFilter()}>
+                        {stockLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />} 筛选
+                    </button>
+                    <button type="button" className="btn-secondary h-9 px-3 text-sm" disabled={stockLoading}
+                        onClick={resetStockFilter}>重置</button>
+                    <span className="text-xs text-slate-400">已选板块 {filterIndustries.length} 个；条件不选表示不限。东财二级仅列出行业总市值 ≥ 1200 亿的板块。结果在下方列表展示，双击行可展开详情。</span>
+                </div>
+            </div>
+
+            {stockLoading && <Spinner text="查询分析中..." />}
+            {filterMeta && !stockLoading && (
+                <div className="card space-y-1 text-xs text-slate-500 dark:text-slate-400" role="status">
+                    <div>
+                        {filterMeta.title} · 候选 {filterMeta.scanned} 只 · 命中 {filterMeta.matched} 只
+                        {filterMeta.asof ? ` · 数据日 ${filterMeta.asof}` : ''} · 条件：{filterMeta.conditions.join('，')}
+                    </div>
+                    <div className="text-[11px] text-slate-400">{filterMeta.note}</div>
+                    {filterMeta.matched === 0 && <div className="text-amber-600 dark:text-amber-400">当前板块与条件下没有匹配的股票。</div>}
+                </div>
+            )}
+            {stockIssues.length > 0 && (
+                <div className="card space-y-2 text-xs" role="status">
+                    <div className="font-medium text-amber-600 dark:text-amber-400">以下 {stockIssues.length} 项未能识别或分析</div>
+                    <ul className="space-y-2">
+                        {stockIssues.map(issue => (
+                            <li key={issue.token} className="space-y-1">
+                                <div className="flex flex-wrap items-baseline gap-2">
+                                    <span className="font-medium text-slate-700 dark:text-slate-200">{issue.token}</span>
+                                    {issue.reason === 'not_found' && <span className="text-slate-500">未找到匹配的股票，请检查名称或代码</span>}
+                                    {issue.reason === 'ambiguous' && <span className="text-slate-500">匹配到多只，请选择：</span>}
+                                    {issue.reason !== 'not_found' && issue.reason !== 'ambiguous' && <span className="text-amber-600 dark:text-amber-400">{issue.reason}</span>}
+                                </div>
+                                {issue.reason === 'ambiguous' && (
+                                    <div className="flex flex-wrap gap-1.5 pl-1">
+                                        {(issue.candidates || []).slice(0, 12).map(candidate => (
+                                            <button key={candidate.symbol} type="button" className="btn-secondary text-xs h-7 px-2"
+                                                onClick={() => chooseStockCandidate(issue.token, candidate.symbol)}>
+                                                {candidate.name} <span className="font-mono text-slate-400">{stockCodeOf(candidate.symbol) || candidate.symbol}</span>
                                             </button>
-                                            <button type="button" className="p-2 text-slate-400 hover:text-rose-500"
-                                                aria-label={`取消收藏${item.name} ${item.code}`}
+                                        ))}
+                                    </div>
+                                )}
+                            </li>
+                        ))}
+                    </ul>
+                </div>
+            )}
+            {stockRows.length > 0 && (
+                <div className="card space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="font-medium text-slate-900 dark:text-slate-100">个股徐氏指标（{stockRows.length} 只）</h3>
+                        <span className="text-xs text-slate-400">点击股票名称看蜡烛图 · 双击行或点「详情」展开结构、通道、均线与多周期复核</span>
+                    </div>
+                    <Table dense head={['股票', '收盘 / 指标日', '最新报价 / 时间', '底部', '顶部', '趋势', '模型仓位', '九转', 'DIF', '建议', '操作']}>
+                        {stockRows.map(({ token, data }) => {
+                            const expanded = stockExpanded.has(data.code)
+                            const favorite = stockFavorites.some(item => item.code === data.code)
+                            const quote = latestXuQuote(data.realtime, favoriteSnapshot?.quotes?.[data.code])
+                            return (
+                                <Fragment key={data.code}>
+                                    <tr className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top cursor-pointer"
+                                        title="双击展开或收起详情"
+                                        onDoubleClick={e => {
+                                            if ((e.target as HTMLElement).closest('button, a, input, select, textarea')) return
+                                            toggleStockExpanded(data.code)
+                                        }}>
+                                        <td className="px-2 py-1.5">
+                                            <button type="button" className="text-left font-medium text-slate-800 dark:text-slate-100 hover:text-blue-500"
+                                                title={`${data.name || data.code} · 点击查看蜡烛图`}
+                                                onClick={() => setCandleTarget({ code: data.code, name: data.name || data.code })}>
+                                                {data.name || data.code}
+                                            </button>
+                                            <span className="ml-1.5 font-mono text-xs text-slate-400">{data.code}</span>
+                                            <div className="text-[11px] text-slate-400">{data.industry || token}</div>
+                                        </td>
+                                        <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                            {fmt(data.close)} <span className={(data.pct || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}>{fmtPct(data.pct)}</span>
+                                            <small className="block text-slate-400">{data.asof}</small>
+                                        </td>
+                                        <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                                            title={quote ? `腾讯行情 ${quote.time}（北京时间）` : '暂无有效报价'}>
+                                            {quote ? <>
+                                                {fmt(quote.price)} <span className={quote.pct >= 0 ? 'text-rose-500' : 'text-emerald-500'}>{fmtPct(quote.pct)}</span>
+                                                <small className="block text-slate-400">{quote.time.slice(5)}</small>
+                                            </> : '—'}
+                                        </td>
+                                        <td className="px-2 py-1.5"><StatusBadge status={data.bottom_status} /></td>
+                                        <td className="px-2 py-1.5"><StatusBadge status={data.top_status} /></td>
+                                        <td className="px-2 py-1.5"><TrendBadge channel={data.channel} /></td>
+                                        <td className="px-2 py-1.5"><PositionBadge position={data.position} /></td>
+                                        <td className="px-2 py-1.5 text-slate-500 whitespace-nowrap">{data.td_text || '—'}</td>
+                                        <td className="px-2 py-1.5 text-slate-500">{fmt(data.dif, 3)}</td>
+                                        <td className="px-2 py-1.5 max-w-[260px]"><AdviceCell text={data.advice} detail={data.verdict} /></td>
+                                        <td className="px-2 py-1.5 whitespace-nowrap">
+                                            <button type="button" className="text-xs text-sky-600 dark:text-sky-400 hover:underline"
+                                                aria-expanded={expanded} onClick={() => toggleStockExpanded(data.code)}>
+                                                {expanded ? '收起' : '详情'}
+                                            </button>
+                                            <button type="button" className="ml-2 align-middle text-slate-400 hover:text-amber-500 disabled:opacity-50"
+                                                title={favorite ? '取消收藏' : '收藏'}
+                                                aria-label={favorite ? `取消收藏${data.name || data.code}` : `收藏${data.name || data.code}`}
+                                                aria-pressed={favorite}
                                                 disabled={favoritesLoading || !!favoritesError}
-                                                onClick={() => void changeStockFavorite(item, true)}>
-                                                <X className="w-4 h-4" />
+                                                onClick={() => void changeStockFavorite({ code: data.code, name: data.name || data.code }, favorite)}>
+                                                <Star className="inline w-4 h-4" fill={favorite ? 'currentColor' : 'none'} />
+                                            </button>
+                                        </td>
+                                    </tr>
+                                    {expanded && (
+                                        <tr className="bg-slate-50/80 dark:bg-slate-800/30">
+                                            <td colSpan={11} className="px-3 py-3 space-y-3">
+                                                <div className={`text-sm font-medium ${data.verdict?.startsWith('★') ? 'text-rose-500' : data.verdict?.startsWith('⚠') ? 'text-amber-600 dark:text-amber-400' : 'text-slate-600 dark:text-slate-300'}`}>
+                                                    {data.verdict}
+                                                </div>
+                                                <div className="flex flex-wrap items-center gap-3 text-xs">
+                                                    <span className="inline-flex items-center gap-1"><PathBadge path={data.structure_path} /><span className="text-slate-400">结构路径</span></span>
+                                                    <span className="inline-flex items-center gap-1"><PathBadge path={data.trend_path} /><span className="text-slate-400">趋势路径</span></span>
+                                                    <span className="inline-flex items-center gap-1"><span className="text-slate-400">当前路径</span><PathBadge path={data.active_path} /></span>
+                                                    <span className="text-slate-400">指标日 {data.asof} · {data.bars} 根</span>
+                                                </div>
+                                                <div className="rounded-md bg-white/70 dark:bg-slate-900/40 px-3 py-2 text-sm text-slate-700 dark:text-slate-200">{data.advice}</div>
+                                                <div className="space-y-1">
+                                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                                        <label htmlFor={`stock-note-${data.code}`} className="text-xs font-medium text-slate-600 dark:text-slate-300">个股记录</label>
+                                                        <span className="text-[11px] text-slate-400" role="status">
+                                                            {stockNoteStatus[data.code] === 'saving' ? '保存中…'
+                                                                : stockNoteStatus[data.code] === 'error' ? '保存失败，修改后会重试'
+                                                                    : stockNoteStatus[data.code] === 'saved' ? '已保存到项目'
+                                                                        : stockNotes[data.code] ? '已自动保存' : '输入后自动保存到项目'}
+                                                        </span>
+                                                    </div>
+                                                    <textarea id={`stock-note-${data.code}`} className="input w-full min-h-[76px] text-base font-bold text-rose-600 dark:text-rose-400 leading-6"
+                                                        placeholder="记录这只股票的操作计划、观察点或风险，输入后自动保存到项目"
+                                                        value={stockNotes[data.code] || ''}
+                                                        onChange={e => updateStockNote(data.code, e.target.value)}
+                                                        onBlur={e => flushStockNote(data.code, e.currentTarget.value)} />
+                                                </div>
+                                                <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                                                    <StructCard title="底部结构" s={data.bottom} bare />
+                                                    <StructCard title="顶部结构" s={data.top} bare />
+                                                    <div className="space-y-2 text-xs min-w-0">
+                                                        <div className="flex items-center gap-2 font-medium text-slate-900 dark:text-slate-100 text-sm">多空通道 · EMA 25/90 近似</div>
+                                                        <div className="flex items-center gap-2"><TrendBadge channel={data.channel} /><PositionBadge position={data.position} /></div>
+                                                        <div className="text-slate-500">{data.trend_text}</div>
+                                                        <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+                                                            <div className="text-slate-400">短线</div>
+                                                            <div className="text-slate-600 dark:text-slate-300">
+                                                                <span className={STATE_COLOR[data.channel?.short?.state || '']}>{data.channel?.short?.state}</span>
+                                                                <span className="text-slate-400"> · 上轨 {fmt(data.channel?.short?.upper)} / 下轨 {fmt(data.channel?.short?.lower)}</span>
+                                                            </div>
+                                                            <div className="text-slate-400">长线</div>
+                                                            <div className="text-slate-600 dark:text-slate-300">
+                                                                <span className={STATE_COLOR[data.channel?.long?.state || '']}>{data.channel?.long?.state}</span>
+                                                                <span className="text-slate-400"> · 上轨 {fmt(data.channel?.long?.upper)} / 下轨 {fmt(data.channel?.long?.lower)}</span>
+                                                            </div>
+                                                            <div className="text-slate-400">翻转于</div><div className="text-slate-600 dark:text-slate-300">{data.channel?.short?.since_date || '—'} / {data.channel?.long?.since_date || '—'}</div>
+                                                            <div className="text-slate-400">DIF / DEA / 柱</div>
+                                                            <div className="text-slate-600 dark:text-slate-300">{fmt(data.dif, 3)} / {fmt(data.dea, 3)} / <span className={data.bar_color === '红' ? 'text-rose-500' : 'text-emerald-500'}>{fmt(data.bar, 3)}</span></div>
+                                                            <div className="text-slate-400">九转</div><div className="text-slate-600 dark:text-slate-300">{data.td_text}（底 {data.td_bottom} / 顶 {data.td_top}）</div>
+                                                            <div className="text-slate-400">5/20均量比</div><div>{fmt(data.vol_ratio_5_20)}</div>
+                                                            <div className="text-slate-400" title="当日总量 / 此前五日均量，按完整交易日折算，非盘中量比">收盘量比（前5日）</div><div>{fmt(data.volume_ratio)}</div>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                                <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                                                    <div className="space-y-1 text-xs min-w-0">
+                                                        <div className="font-medium text-slate-900 dark:text-slate-100 text-sm">均线 / 多头排列</div>
+                                                        <div className="grid grid-cols-3 gap-x-2 gap-y-1">
+                                                            {Object.entries(data.ma || {}).map(([k, v]) => (
+                                                                <span key={k} className="text-slate-500">{k.toUpperCase()} <span className="text-slate-700 dark:text-slate-200">{fmt(v)}</span></span>
+                                                            ))}
+                                                        </div>
+                                                        <div className="text-slate-500">
+                                                            {data.bull ? '多头排列' : '非多头排列'} · 价上MA20 {data.above20 ? '✓' : '✗'} · 价上MA60 {data.above60 ? '✓' : '✗'}
+                                                        </div>
+                                                    </div>
+                                                    {data.rebound_box ? (
+                                                        <div className="space-y-1 text-xs min-w-0">
+                                                            <div className="font-medium text-slate-900 dark:text-slate-100 text-sm">反弹框 · 模型选段</div>
+                                                            <p className="text-slate-500">{data.rebound_box.high_date} → {data.rebound_box.low_date}</p>
+                                                            <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-slate-600 dark:text-slate-300">
+                                                                <span className="text-slate-400">高</span><span>{fmt(data.rebound_box.high)}</span>
+                                                                <span className="text-slate-400">75%</span><span>{fmt(data.rebound_box.p75)}</span>
+                                                                <span className="text-slate-400">50%</span><span>{fmt(data.rebound_box.p50)}</span>
+                                                                <span className="text-slate-400">25%</span><span>{fmt(data.rebound_box.p25)}</span>
+                                                                <span className="text-slate-400">低</span><span>{fmt(data.rebound_box.low)}</span>
+                                                            </div>
+                                                        </div>
+                                                    ) : <div className="text-xs text-slate-400">反弹框：—</div>}
+                                                    <div className="space-y-1 text-xs text-slate-500 min-w-0">
+                                                        <div>最近低点：{data.last_low ? `${data.last_low.low}（${data.last_low.date}）` : '—'}</div>
+                                                        <div>最近高点：{data.last_high ? `${data.last_high.high}（${data.last_high.date}）` : '—'}</div>
+                                                        <div>DIF {fmt(data.dif, 3)} · 失效线 {fmt(data.fail_line, 3)} · 纠错线 {fmt(data.correction_line)}</div>
+                                                    </div>
+                                                </div>
+                                                <div className="min-w-0 space-y-3">
+                                                    <XuStockValuation code={data.code} refreshKey={stockDetailRefresh} />
+                                                    <XuStockCandles code={data.code} refreshKey={stockDetailRefresh} />
+                                                </div>
+                                                <XuPeriodReview key={`${data.code}:${data.asof}`} code={data.code} asof={data.asof} />
+                                            </td>
+                                        </tr>
+                                    )}
+                                </Fragment>
+                            )
+                        })}
+                    </Table>
+                </div>
+            )}
+            </div>
+
+            <aside className="card space-y-2 xl:sticky xl:top-4" aria-label="我的持仓">
+                <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-medium text-slate-900 dark:text-slate-100">我的持仓</h3>
+                    <span className="text-xs text-slate-400">{holdings.length} 只</span>
+                </div>
+                <p className="text-xs text-slate-400">独立列表，不同步原持仓清单；右键左侧收藏可添加，点击查看分析</p>
+                {holdingsError && <div className="text-xs text-rose-500" role="alert">{holdingsError}</div>}
+                {holdingsLoading && holdings.length === 0 ? (
+                    <p className="text-sm text-slate-400">正在加载持仓...</p>
+                ) : holdings.length === 0 ? (
+                    <p className="text-sm text-slate-400">暂无持仓，右键左侧收藏添加。</p>
+                ) : (
+                    <div className="max-h-64 xl:max-h-[70vh] overflow-y-auto space-y-2">
+                        {groupedHoldings.map(group => (
+                            <section key={group.industry} aria-label={`${group.industry}行业持仓`}>
+                                <div className="flex items-center justify-between gap-2 px-2 py-0.5 mb-0.5 rounded bg-slate-100/70 dark:bg-slate-800/70 text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                    <span className="truncate" title={group.industry}>{group.industry}</span>
+                                    <span className="shrink-0">{group.items.length} 只</span>
+                                </div>
+                                <ul className="space-y-0.5">
+                                    {group.items.map(item => (
+                                        <li key={item.code} className={`flex items-center rounded-md ${stockRowCodes.has(item.code) ? 'bg-blue-500/10' : 'hover:bg-slate-100 dark:hover:bg-slate-800/60'}`}>
+                                            <button type="button" className="flex-1 min-w-0 px-2 py-1 text-left text-xs text-slate-700 dark:text-slate-200 hover:text-blue-500"
+                                                aria-current={stockRowCodes.has(item.code) ? 'true' : undefined}
+                                                onClick={() => openStock(item.code)}>
+                                                <span className="flex items-baseline gap-1.5">
+                                                    <span className="truncate font-medium">{item.name}</span>
+                                                    <span className="shrink-0 font-mono text-[10px] text-slate-400">{item.code}</span>
+                                                </span>
+                                            </button>
+                                            <button type="button" className="p-1 text-slate-400 hover:text-rose-500"
+                                                aria-label={`从我的持仓移除${item.name} ${item.code}`}
+                                                disabled={holdingsSaving}
+                                                onClick={() => void removeHolding(item)}>
+                                                <X className="w-3 h-3" />
                                             </button>
                                         </li>
                                     ))}
@@ -1222,237 +1805,26 @@ export default function Xu() {
                 )}
             </aside>
 
-            <div className="min-w-0 space-y-6">
-            <div className="card space-y-3">
-                <form className="flex flex-wrap items-center gap-3" onSubmit={e => { e.preventDefault(); void runStock() }}>
-                    <div className="relative flex-1 min-w-[220px]">
-                        <Search aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                        <input className="input pl-9 h-10 w-full" aria-label="股票名称或代码" autoComplete="off"
-                            placeholder="输入名称或代码（如 比亚迪 / 002594.SZ）"
-                            value={stockInput} disabled={stockLoading} onChange={e => {
-                                setStockInput(e.target.value)
-                                setStockMatches([])
-                                setError('')
-                            }} />
+            {favoriteMenu && (
+                <div className="fixed inset-0 z-40" onClick={() => setFavoriteMenu(null)}
+                    onContextMenu={e => { e.preventDefault(); setFavoriteMenu(null) }}>
+                    <div className="fixed z-50 min-w-[160px] rounded-lg border border-slate-200 bg-white p-1 text-xs shadow-lg dark:border-slate-700 dark:bg-slate-900"
+                        style={{ left: Math.min(favoriteMenu.x, window.innerWidth - 180), top: Math.min(favoriteMenu.y, window.innerHeight - 90) }}
+                        onClick={e => e.stopPropagation()}>
+                        <div className="px-2 py-1 text-[11px] text-slate-400">{favoriteMenu.item.name} {favoriteMenu.item.code}</div>
+                        {holdings.some(holding => holding.code === favoriteMenu.item.code) ? (
+                            <button type="button" className="w-full rounded px-2 py-1.5 text-left text-rose-500 hover:bg-slate-100 disabled:opacity-50 dark:hover:bg-slate-800"
+                                disabled={holdingsSaving} onClick={() => void removeHolding(favoriteMenu.item)}>从我的持仓移除</button>
+                        ) : (
+                            <button type="button" className="w-full rounded px-2 py-1.5 text-left text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                                disabled={holdingsSaving} onClick={() => void addHolding(favoriteMenu.item)}>添加到我的持仓</button>
+                        )}
                     </div>
-                    <button type="submit" className="btn-primary h-10 px-5 flex items-center gap-1.5" disabled={stockLoading || !stockInput.trim()}>
-                        {stockLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />} 搜索并分析
-                    </button>
-                </form>
-                {stockMatches.length > 0 && (
-                    <div className="space-y-2">
-                        <p className="text-xs text-slate-500" role="status">找到多个匹配结果，请选择要分析的股票：</p>
-                        <ul className="max-h-60 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-700 border border-slate-200 dark:border-slate-700 rounded-lg">
-                            {stockMatches.map(result => (
-                                <li key={result.symbol}>
-                                    <button type="button"
-                                        className="w-full flex items-baseline gap-3 px-3 py-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/60"
-                                        onClick={() => { setStockInput(result.name); void runStock(result.symbol) }}>
-                                        <span className="text-sm font-medium text-slate-900 dark:text-slate-100">{result.name}</span>
-                                        <span className="text-xs font-mono text-slate-500">{result.symbol}</span>
-                                    </button>
-                                </li>
-                            ))}
-                        </ul>
-                    </div>
-                )}
-                <div className="text-xs text-slate-400">结构与趋势用前复权日线，下方行情图不复权。盘中信号待收盘确认，个股仓位仅为趋势基准，不决定组合总仓位。</div>
-            </div>
-
-            {stockLoading && <Spinner text="查询分析中..." />}
-            {stock && !stock.error && (
-                <>
-                    <div className="card space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                            <div className="flex items-baseline gap-3">
-                                <span className="text-xl font-bold text-slate-900 dark:text-slate-100">{stock.name}</span>
-                                <span className="font-mono text-sm text-slate-500">{stock.code}</span>
-                                <span className="text-lg font-semibold text-slate-900 dark:text-slate-100">{fmt(stock.close)}</span>
-                                <span className={`text-sm ${(stock.pct || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{fmtPct(stock.pct)}</span>
-                                {stock.industry && <span className="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">{stock.industry}</span>}
-                            </div>
-                            <div className="flex items-center gap-3">
-                                <span className="text-xs text-slate-400">asof {stock.asof}</span>
-                                <button type="button" className="btn-secondary flex items-center gap-1.5 text-sm"
-                                    aria-pressed={stockFavorites.some(item => item.code === stock.code)}
-                                    disabled={favoritesLoading || !!favoritesError}
-                                    onClick={() => {
-                                        const exists = stockFavorites.some(item => item.code === stock.code)
-                                        void changeStockFavorite({ code: stock.code, name: stock.name || stock.code }, exists)
-                                    }}>
-                                    <Star className="w-4 h-4" />
-                                    {stockFavorites.some(item => item.code === stock.code) ? '取消收藏' : '收藏'}
-                                </button>
-                            </div>
-                        </div>
-                        <div className={`text-sm font-medium ${stock.verdict?.startsWith('★') ? 'text-rose-500' : stock.verdict?.startsWith('⚠') ? 'text-amber-600 dark:text-amber-400' : 'text-slate-600 dark:text-slate-300'}`}>
-                            {stock.verdict}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-3 text-xs">
-                            <span className="inline-flex items-center gap-1"><PathBadge path={stock.structure_path} /><span className="text-slate-400">结构路径</span></span>
-                            <span className="inline-flex items-center gap-1"><PathBadge path={stock.trend_path} /><span className="text-slate-400">趋势路径</span></span>
-                            <span className="inline-flex items-center gap-1"><span className="text-slate-400">当前路径</span><PathBadge path={stock.active_path} /></span>
-                        </div>
-                        <div className="rounded-lg bg-slate-50 dark:bg-slate-800/60 px-3 py-2 text-sm text-slate-700 dark:text-slate-200">{stock.advice}</div>
-                    </div>
-
-                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                        <StructCard title="底部结构" s={stock.bottom} />
-                        <StructCard title="顶部结构" s={stock.top} />
-                        <div className="card space-y-2">
-                            <div className="font-medium text-slate-900 dark:text-slate-100 text-sm">多空通道（仿交易师口径）</div>
-                            <div className="flex items-center gap-2 text-sm"><TrendBadge channel={stock.channel} /><PositionBadge position={stock.position} /></div>
-                            <div className="text-xs text-slate-500">{stock.trend_text}</div>
-                            <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs pt-1">
-                                <div className="text-slate-400">短线</div>
-                                <div className="text-slate-600 dark:text-slate-300">
-                                    <span className={STATE_COLOR[stock.channel?.short?.state || '']}>{stock.channel?.short?.state}</span>
-                                    <span className="text-slate-400"> · 上轨 {fmt(stock.channel?.short?.upper)} / 下轨 {fmt(stock.channel?.short?.lower)}</span>
-                                </div>
-                                <div className="text-slate-400">长线</div>
-                                <div className="text-slate-600 dark:text-slate-300">
-                                    <span className={STATE_COLOR[stock.channel?.long?.state || '']}>{stock.channel?.long?.state}</span>
-                                    <span className="text-slate-400"> · 上轨 {fmt(stock.channel?.long?.upper)} / 下轨 {fmt(stock.channel?.long?.lower)}</span>
-                                </div>
-                                <div className="text-slate-400">翻转于</div><div className="text-slate-600 dark:text-slate-300">{stock.channel?.short?.since_date || '—'} / {stock.channel?.long?.since_date || '—'}</div>
-                                <div className="text-slate-400">DIF / DEA / 柱</div>
-                                <div className="text-slate-600 dark:text-slate-300">{fmt(stock.dif, 3)} / {fmt(stock.dea, 3)} / <span className={stock.bar_color === '红' ? 'text-rose-500' : 'text-emerald-500'}>{fmt(stock.bar, 3)}</span></div>
-                                <div className="text-slate-400">九转</div><div className="text-slate-600 dark:text-slate-300">{stock.td_text}（底 {stock.td_bottom} / 顶 {stock.td_top}）</div>
-                                <div className="text-slate-400">量比(5/20)</div><div className="text-slate-600 dark:text-slate-300">{fmt(stock.vol_ratio_5_20)}</div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                        <div className="lg:col-span-2 min-w-0">
-                            <XuStockCandles code={stock.code} />
-                        </div>
-                        <div className="space-y-4">
-                            <div className="card space-y-2">
-                                <div className="font-medium text-slate-900 dark:text-slate-100 text-sm">均线 / 多头排列</div>
-                                <div className="grid grid-cols-3 gap-x-2 gap-y-1 text-xs">
-                                    {Object.entries(stock.ma || {}).map(([k, v]) => (
-                                        <span key={k} className="text-slate-500">{k.toUpperCase()} <span className="text-slate-700 dark:text-slate-200">{fmt(v)}</span></span>
-                                    ))}
-                                </div>
-                                <div className="text-xs text-slate-500">
-                                    {stock.bull ? '多头排列' : '非多头排列'} · 价上MA20 {stock.above20 ? '✓' : '✗'} · 价上MA60 {stock.above60 ? '✓' : '✗'}
-                                </div>
-                            </div>
-                            {stock.rebound_box && (
-                                <div className="card space-y-2">
-                                    <div className="font-medium text-slate-900 dark:text-slate-100 text-sm">反弹框</div>
-                                    <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
-                                        <span className="text-slate-400">高</span><span>{fmt(stock.rebound_box.high)}</span>
-                                        <span className="text-slate-400">75%</span><span>{fmt(stock.rebound_box.p75)}</span>
-                                        <span className="text-slate-400">50%</span><span>{fmt(stock.rebound_box.p50)}</span>
-                                        <span className="text-slate-400">25%</span><span>{fmt(stock.rebound_box.p25)}</span>
-                                        <span className="text-slate-400">低</span><span>{fmt(stock.rebound_box.low)}</span>
-                                    </div>
-                                </div>
-                            )}
-                            <div className="card space-y-1 text-xs text-slate-500">
-                                <div>最近低点：{stock.last_low ? `${stock.last_low.low}（${stock.last_low.date}）` : '—'}</div>
-                                <div>最近高点：{stock.last_high ? `${stock.last_high.high}（${stock.last_high.date}）` : '—'}</div>
-                            </div>
-                        </div>
-                    </div>
-                </>
-            )}
-            {stock?.error && <ErrorBox text={stock.error} />}
-            </div>
-        </div>
-    )
-
-    const renderPortfolio = () => (
-        <div className="space-y-6">
-            <div className="card space-y-3">
-                <div className="flex items-center gap-2">
-                    <Briefcase className="w-4 h-4 text-blue-500" />
-                    <h3 className="font-medium text-slate-900 dark:text-slate-100">我的持仓（名称或代码混排，空格/逗号/换行分隔）</h3>
-                </div>
-                <textarea
-                    className="input w-full min-h-[92px] font-mono text-xs leading-5"
-                    placeholder="例如：比亚迪 603019 600519.SH 浪潮信息"
-                    value={tokensText}
-                    onChange={e => { setTokensText(e.target.value); persistTokens(e.target.value) }}
-                />
-                <div className="flex flex-wrap items-center gap-3">
-                    <div>
-                        <label className="block text-xs text-slate-500 mb-1">回测截止日</label>
-                        <input type="date" className="input h-9" value={portfolioAsof} onChange={e => setPortfolioAsof(e.target.value)} />
-                    </div>
-                    <div>
-                        <label className="block text-xs text-slate-500 mb-1">回测观察</label>
-                        <select className="input h-9" value={portfolioFwd} onChange={e => setPortfolioFwd(Number(e.target.value))}>
-                            {FWD_OPTIONS.map(n => <option key={n} value={n}>{n === 0 ? '关闭' : `截止日后 ${n} 日`}</option>)}
-                        </select>
-                    </div>
-                    <label className="flex items-center gap-1.5 text-xs text-slate-500 h-9">
-                        <input type="checkbox" checked={portfolioSimulate} onChange={e => setPortfolioSimulate(e.target.checked)} />
-                        日线规则模拟
-                    </label>
-                    <button className="btn-primary h-9 px-4 text-sm flex items-center gap-1.5" disabled={portfolioLoading} onClick={() => void runPortfolio(false)}>
-                        {portfolioLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />} 分析持仓
-                    </button>
-                    <button className="btn-secondary h-9 px-3 text-sm flex items-center gap-1" onClick={() => { void api.saveXuPortfolio(parseTokens(tokensText), false).then(() => setDigestResult('持仓清单已保存到服务端')) }}>
-                        <Save className="w-3.5 h-3.5" /> 保存清单
-                    </button>
-                    <button className="btn-secondary h-9 px-3 text-sm flex items-center gap-1" disabled={digestRunning} onClick={() => void runDigest()}>
-                        {digestRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CalendarClock className="w-3.5 h-3.5" />} 生成持仓日报
-                    </button>
-                </div>
-                {digestResult && <div className="text-xs text-emerald-600 dark:text-emerald-400">{digestResult}</div>}
-                {unresolved.length > 0 && <div className="text-xs text-amber-600 dark:text-amber-400">未识别：{unresolved.join('、')}</div>}
-            </div>
-
-            {portfolioLoading && <Spinner text="分析持仓中..." />}
-            {portfolioSimulate && <SimulationNote />}
-            {portfolioItems.length > 0 && (
-                <div className="card space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h3 className="font-medium text-slate-900 dark:text-slate-100">持仓徐氏指标汇总（{portfolioItems.length} 只）</h3>
-                        <span className="text-xs text-slate-400">点击表头排序，再点切换升/降序</span>
-                    </div>
-                    <Table dense sort={portfolioSort} onSort={sortPortfolio} head={[
-                        { label: '代码', key: 'code' }, { label: '名称', key: 'name' }, { label: '行业', key: 'industry' },
-                        { label: '现价', key: 'close' }, { label: '涨跌%', key: 'pct' }, { label: '状态', key: 'verdict' },
-                        { label: '建议', key: 'advice' }, { label: '路径', key: 'active_path' }, { label: '趋势', key: 'trend_state' },
-                        { label: '仓位', key: 'position' }, { label: '底部', key: 'bottom_status' }, { label: '顶部', key: 'top_status' },
-                        { label: 'DIF', key: 'dif' }, { label: '失效线', key: 'fail_line' }, { label: '纠错线', key: 'correction_line' },
-                        { label: '九转', key: 'td_text' }, { label: '量比', key: 'vol_ratio_5_20' }, { label: '级别', key: 'level' },
-                        ...(portfolioFwd > 0 ? [{ label: `回测${portfolioFwd}日`, key: 'fwd_text' }] : []),
-                        ...(portfolioSimulate ? [{ label: '模拟对照', key: 'sim_text' }] : []),
-                    ]}>
-                        {sortedPortfolio.map(it => (
-                            <tr key={it.code} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                                <td className="px-2 py-1.5 font-mono text-slate-500">{it.code}</td>
-                                <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">{it.name}</td>
-                                <td className="px-2 py-1.5 text-slate-500">{it.industry || '—'}</td>
-                                <td className="px-2 py-1.5 text-slate-600 dark:text-slate-300">{fmt(it.close)}</td>
-                                <td className={`px-2 py-1.5 ${(it.pct || 0) >= 0 ? 'text-rose-500' : 'text-emerald-500'}`}>{fmtPct(it.pct)}</td>
-                                <td className="px-2 py-1.5 max-w-[260px] truncate" title={it.verdict}>{it.verdict}</td>
-                                <td className="px-2 py-1.5"><AdviceCell text={it.advice} detail={it.verdict} /></td>
-                                <td className="px-2 py-1.5"><PathBadge path={it.active_path} /></td>
-                                <td className="px-2 py-1.5 text-[11px] text-slate-500 whitespace-nowrap">{it.trend_state}</td>
-                                <td className="px-2 py-1.5"><PositionBadge position={it.position} /></td>
-                                <td className="px-2 py-1.5"><StatusBadge status={it.bottom_status} /></td>
-                                <td className="px-2 py-1.5"><StatusBadge status={it.top_status} /></td>
-                                <td className="px-2 py-1.5 text-slate-500">{fmt(it.dif, 3)}</td>
-                                <td className="px-2 py-1.5 text-slate-500">{fmt(it.fail_line, 3)}</td>
-                                <td className="px-2 py-1.5 text-slate-500">{fmt(it.correction_line)}</td>
-                                <td className="px-2 py-1.5 text-slate-500">{it.td_text}</td>
-                                <td className="px-2 py-1.5 text-slate-500">{fmt(it.vol_ratio_5_20)}</td>
-                                <td className="px-2 py-1.5 text-slate-400 text-[11px] max-w-[160px] truncate" title={it.level}>{it.level || '—'}</td>
-                                {portfolioFwd > 0 && <td className="px-2 py-1.5 text-slate-500" title={it.fwd_detail}>{it.fwd_text || '—'}</td>}
-                                {portfolioSimulate && <SimulationCell {...it} />}
-                            </tr>
-                        ))}
-                    </Table>
                 </div>
             )}
         </div>
-    )
+        )
+    }
 
     const renderRotation = () => {
         const dates = rotation?.dates || []
@@ -1612,8 +1984,12 @@ export default function Xu() {
                             </span>
                         ))}
                         <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-500">
-                            共分析 {scanResult.count} 只 · {scanResult.updated}
+                            指标日 {scanResult.asof || '—'} · 同日 {scanResult.count} 只 · 排除异日 {scanResult.stale?.length ?? 0} 只
                         </span>
+                        <label className="inline-flex items-center gap-1.5">
+                            <input type="checkbox" checked={eventsOnly} onChange={e => setEventsOnly(e.target.checked)} />
+                            梯队只看指标日新形成、确认或钝化加 9
+                        </label>
                     </div>
 
                     <div className="card space-y-3">
@@ -1633,9 +2009,9 @@ export default function Xu() {
                     </div>
 
                     <div className="card space-y-3">
-                        <h3 className="font-medium text-rose-500 text-sm">第一梯队 · 100%/70%（{scanResult.first_tier.length}）</h3>
-                        <Table dense head={['代码', '名称', '行业', '现价', '涨跌%', '底部', '顶部', '趋势', '仓位', '纠错线', '九转', '建议']}>
-                            {scanResult.first_tier.length === 0 ? emptyRow() : scanResult.first_tier.slice(0, 200).map(r => (
+                        <h3 className="font-medium text-rose-500 text-sm">第一梯队 · 100%/70%（{firstTier.length}，最多展示200只）</h3>
+                        <Table dense head={['代码', '名称', '行业', '收盘', '涨跌%', '底部', '顶部', '趋势', '模型基准', '纠错线', '九转', '观察']}>
+                            {firstTier.length === 0 ? emptyRow() : firstTier.slice(0, 200).map(r => (
                                 <tr key={`${r.industry}-${r.code}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                                     <td className="px-2 py-1.5 font-mono text-slate-500">{r.code}</td>
                                     <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">{r.name}</td>
@@ -1655,9 +2031,9 @@ export default function Xu() {
                     </div>
 
                     <div className="card space-y-3">
-                        <h3 className="font-medium text-violet-500 text-sm">第二梯队 · 底部钝化（{scanResult.second_tier.length}）</h3>
+                        <h3 className="font-medium text-violet-500 text-sm">第二梯队 · 底部钝化（{secondTier.length}，最多展示200只）</h3>
                         <Table dense head={['代码', '名称', '行业', '现价', '涨跌%', '级别', '纠错线', '失效线', '九转', '建议']}>
-                            {scanResult.second_tier.length === 0 ? emptyRow() : scanResult.second_tier.slice(0, 200).map(r => (
+                            {secondTier.length === 0 ? emptyRow() : secondTier.slice(0, 200).map(r => (
                                 <tr key={`${r.industry}-${r.code}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                                     <td className="px-2 py-1.5 font-mono text-slate-500">{r.code}</td>
                                     <td className="px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200">{r.name}</td>
@@ -1706,7 +2082,7 @@ export default function Xu() {
                         <TrendingUp className="w-6 h-6 text-rose-500" /> 徐老师选股
                     </h1>
                     <p className="text-slate-500 dark:text-slate-400 mt-1 text-sm">
-                        徐小明课程体系 · 结构量化标准（钝化 → DIF转折70% → 金叉100% → 纠错）+ 多空通道；技术面推演，不构成投资建议
+                        课程规则复核 · 钝化是观察状态，DIF 转折为 70%，反向柱确认为 100%，不是成功率。通道及仓位为 EMA 25/90 模型近似，不是老师实盘。
                     </p>
                 </div>
             </div>
@@ -1730,14 +2106,17 @@ export default function Xu() {
 
             {error && <ErrorBox text={error} />}
 
+            {market && !market.coordination && (
+                <p role="alert" className="rounded-lg bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-400">
+                    后端仍在使用旧版规则，可能出现趋势方向误报和结构漏报。请重启 API 后刷新，暂勿采信当前指标与仓位。
+                </p>
+            )}
             {tab === 'market' && renderMarket()}
             <div hidden={tab !== 'plan'}><XuPlanPanel onStock={openStock} /></div>
             {tab === 'rotation' && renderRotation()}
-            {tab === 'sector' && renderSector()}
             {tab === 'stock' && renderStock()}
-            {tab === 'portfolio' && renderPortfolio()}
             {tab === 'scan' && renderScan()}
-            {candleTarget && <XuStockCandleModal target={candleTarget}
+            {candleTarget && <XuStockCandleModal target={candleTarget} refreshKey={tab === 'stock' ? stockDetailRefresh : undefined}
                 onClose={() => setCandleTarget(null)}
                 onInspect={code => { setCandleTarget(null); openStock(code) }} />}
         </div>

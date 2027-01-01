@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
     CandlestickSeries, ColorType, HistogramSeries, createChart,
 } from 'lightweight-charts'
-import type { BusinessDay, CandlestickData, HistogramData, Time, UTCTimestamp } from 'lightweight-charts'
+import type { BusinessDay, CandlestickData, HistogramData, LogicalRange, Time, UTCTimestamp } from 'lightweight-charts'
 import { Loader2 } from 'lucide-react'
 import { api } from '@/services/api'
 
@@ -27,7 +27,7 @@ function chartTime(date: string, intraday: boolean): Time | null {
     return { year: +year, month: +month, day: +day } as BusinessDay
 }
 
-export default function XuStockCandles({ code }: { code: string }) {
+export default function XuStockCandles({ code, refreshKey = 0 }: { code: string; refreshKey?: number }) {
     const [period, setPeriod] = useState<Period>('day')
     const [candles, setCandles] = useState<Candle[]>([])
     const [hovered, setHovered] = useState<Candle | null>(null)
@@ -35,6 +35,9 @@ export default function XuStockCandles({ code }: { code: string }) {
     const [error, setError] = useState('')
     const [isDark, setIsDark] = useState(() => document.documentElement.classList.contains('dark'))
     const containerRef = useRef<HTMLDivElement | null>(null)
+    const loadedFor = useRef<string>()
+    const visibleRange = useRef<{ key: string; range: LogicalRange }>()
+    const chartKey = `${code}:${period}`
 
     useEffect(() => {
         const observer = new MutationObserver(() => setIsDark(document.documentElement.classList.contains('dark')))
@@ -44,18 +47,27 @@ export default function XuStockCandles({ code }: { code: string }) {
 
     useEffect(() => {
         let cancelled = false
-        setLoading(true); setError(''); setCandles([]); setHovered(null)
+        if (loadedFor.current !== chartKey) {
+            loadedFor.current = undefined
+            setLoading(true); setError(''); setCandles([]); setHovered(null)
+        }
         api.getXuStockCandles(code, period).then(result => {
             if (cancelled) return
+            if (!result.candles.length) {
+                setError('暂无该周期的K线数据')
+                return
+            }
+            loadedFor.current = chartKey
+            setError('')
+            setHovered(null)
             setCandles(result.candles)
-            if (!result.candles.length) setError('暂无该周期的K线数据')
         }).catch(e => {
             if (!cancelled) setError(String((e as Error)?.message || e))
         }).finally(() => {
             if (!cancelled) setLoading(false)
         })
         return () => { cancelled = true }
-    }, [code, period])
+    }, [code, period, chartKey, refreshKey])
 
     useEffect(() => {
         const container = containerRef.current
@@ -91,12 +103,20 @@ export default function XuStockCandles({ code }: { code: string }) {
         }
         prices.setData(priceData)
         volumes.setData(volumeData)
-        if (priceData.length) chart.timeScale().fitContent()
+        if (priceData.length) {
+            if (visibleRange.current?.key === chartKey) chart.timeScale().setVisibleLogicalRange(visibleRange.current.range)
+            else chart.timeScale().fitContent()
+        }
         chart.subscribeCrosshairMove(param => setHovered(param.time == null ? null : byTime.get(JSON.stringify(param.time)) || null))
         const resizeObserver = new ResizeObserver(() => chart.applyOptions({ width: container.clientWidth }))
         resizeObserver.observe(container)
-        return () => { resizeObserver.disconnect(); chart.remove() }
-    }, [candles, isDark, period])
+        return () => {
+            const range = chart.timeScale().getVisibleLogicalRange()
+            if (priceData.length && range) visibleRange.current = { key: chartKey, range }
+            resizeObserver.disconnect()
+            chart.remove()
+        }
+    }, [candles, isDark, period, chartKey])
 
     const selected = hovered || candles[candles.length - 1]
     return (
@@ -120,10 +140,11 @@ export default function XuStockCandles({ code }: { code: string }) {
             </div>
             <div className="relative">
                 <div ref={containerRef} className="w-full h-[360px]" />
-                {(loading || error) && <div className="absolute inset-0 flex items-center justify-center gap-2 bg-white/80 dark:bg-slate-900/80 text-sm text-slate-500" role="status">
+                {(loading || (error && !candles.length)) && <div className="absolute inset-0 flex items-center justify-center gap-2 bg-white/80 dark:bg-slate-900/80 text-sm text-slate-500" role="status">
                     {loading ? <><Loader2 className="w-4 h-4 animate-spin" />加载K线...</> : <span className="text-rose-500">{error}</span>}
                 </div>}
             </div>
+            {error && candles.length > 0 && <p className="text-xs text-amber-600" role="status">K线更新失败，保留上次数据：{error}</p>}
             <p className="text-xs text-slate-400">腾讯不复权 · 红涨绿跌 · 分钟线时间为北京时间 · 结构指标仍按日线计算</p>
         </div>
     )

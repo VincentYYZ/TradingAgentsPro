@@ -1,5 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -57,3 +58,58 @@ def test_favorites_include_industry_from_snapshot(tmp_path, monkeypatch):
         {"code": "600570", "name": "恒生电子", "industry": "软件开发"},
         {"code": "000001", "name": "未分类股票"},
     ]
+
+
+def test_favorite_indicators_summary(tmp_path, monkeypatch):
+    monkeypatch.setenv("XU_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(service, "_MEMO", {})
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(service, "time", SimpleNamespace(time=lambda: clock.now))
+    service.add_stock_favorites([
+        {"code": "002594", "name": "比亚迪"},
+        {"code": "600519", "name": "贵州茅台"},
+    ])
+
+    analyses = []
+
+    def fake_payload(cfg, cache, code, name=None, **kwargs):
+        analyses.append(code)
+        return {
+            "asof": "2026-12-30",
+            "bottom_status": "100" if code == "002594" else "idle",
+            "position": "4成" if code == "002594" else "空仓",
+            "td_text": "底9" if code == "002594" else "—",
+        }
+
+    monkeypatch.setattr(service, "_stock_payload", fake_payload)
+    quotes = {
+        "sz002594": {"price": 78.43, "pct": 0.64, "time": "20261231133100"},
+        "sh600519": {"price": 1568.0, "pct": 0, "time": ""},
+    }
+    monkeypatch.setattr(service, "fetch_quotes", lambda symbols, **kwargs: {
+        symbol: quotes[symbol] for symbol in symbols
+    })
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        out = client.get("/v1/xu/stock-favorites/indicators?force=true").json()
+        quotes["sz002594"].update(pct=0.8, time="20261231133200")
+        assert client.get("/v1/xu/stock-favorites/indicators").json()["quotes"]["002594"]["pct"] == 0.64
+        clock.now += 11
+        live_refresh = client.get("/v1/xu/stock-favorites/indicators").json()
+        assert live_refresh["quotes"]["002594"]["pct"] == 0.8
+        assert live_refresh["items"] == out["items"]
+        assert len(analyses) == 2
+        quotes["sz002594"].update(pct=0.9, time="20261231133300")
+        refreshed = client.get("/v1/xu/stock-favorites/indicators?force=true").json()
+        assert refreshed["quotes"]["002594"]["pct"] == 0.9
+        assert refreshed["items"] == out["items"]
+        assert len(analyses) == 4
+    assert out["count"] == 2
+    assert [item["code"] for item in out["favorites"]] == ["002594", "600519"]
+    assert out["quotes"] == {"002594": {"price": 78.43, "pct": 0.64, "time": "2026-12-31 13:31:00"}}
+    assert out["items"]["002594"] == {
+        "asof": "2026-12-30", "bottom_status": "100", "position": "4成", "td_text": "底9",
+    }
+    assert out["items"]["600519"]["bottom_status"] == "idle"
+    assert out["items"]["600519"]["position"] == "空仓"

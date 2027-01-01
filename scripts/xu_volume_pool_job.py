@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """手动/定时执行「自选股池（前一交易日成交量前20/东财二级行业）」维护任务。
 
-默认由后端内置调度每天 06:00 自动执行；也可单独运行：
+默认由后端内置调度每天 08:00–20:00 每 10 分钟自动执行；也可单独运行：
 `.venv/bin/python scripts/xu_volume_pool_job.py [--no-llm]`
 """
 from __future__ import annotations

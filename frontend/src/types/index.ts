@@ -696,7 +696,7 @@ export interface DebateMessage {
 export interface XuChannelSide {
     upper: number
     lower: number
-    state: '红' | '绿' | '粉' | '蓝'
+    state: '红' | '绿' | '粉' | '蓝' | '未知'
     since?: number | null
     since_date?: string | null
     flip_to?: string
@@ -709,8 +709,8 @@ export interface XuChannel {
     long: XuChannelSide
     short_span?: number
     long_span?: number
-    position: '满仓' | '6成' | '4成' | '空仓'
-    position_pct?: number
+    position: '满仓' | '6成' | '4成' | '空仓' | '无法确认'
+    position_pct?: number | null
     note?: string
 }
 
@@ -722,11 +722,17 @@ export interface XuRefSegment {
     ext_close: number
     ext_dif: number
     ext_date?: string
+    dif_date?: string
+    distance?: number
     price_new?: boolean
     dif_ok?: boolean
 }
 
 export interface XuStruct {
+    event?: string | null
+    dunhua_date?: string
+    rev_corrected?: boolean
+    age_bars?: number | null
     status: 'none' | 'idle' | 'dunhua' | '70' | '100' | 'invalid'
     label: string
     ref?: XuRefSegment | null
@@ -774,6 +780,9 @@ export interface XuMarketIndex {
 }
 
 export interface XuReport {
+    history?: { date: string; line?: number; file?: string; quote?: string; metric: string
+        expected: string; actual: string; result: string }[]
+    comparisons?: { line: number; text: string; result: string }[]
     found: boolean
     date?: string
     name?: string
@@ -785,6 +794,7 @@ export interface XuReport {
 }
 
 export interface XuMarketResponse {
+    coordination?: { asof?: string; available: number; bottom: string[]; top: string[]; bottom_nine: string[]; top_nine: string[] }
     indices: XuMarketIndex[]
     report: XuReport
     updated: string
@@ -826,6 +836,10 @@ export interface XuSimulation {
 }
 
 export interface XuSectorRow {
+    bottom_event?: string | null
+    bottom_turn?: string | null
+    bottom_nine?: boolean
+    trend_event?: string
     code: string
     name: string
     close?: number
@@ -905,6 +919,8 @@ export interface XuSectorCurveResponse {
 }
 
 export interface XuStockResponse {
+    volume_ratio?: number | null
+    bars?: number
     code: string
     name?: string
     asof?: string
@@ -934,7 +950,7 @@ export interface XuStockResponse {
     td_text?: string
     last_low?: { date: string; low: number } | null
     last_high?: { date: string; high: number } | null
-    rebound_box?: { high: number; low: number; p25: number; p50: number; p75: number } | null
+    rebound_box?: { high: number; low: number; high_date: string; low_date: string; p25: number; p50: number; p75: number } | null
     channel?: XuChannel
     trend_state?: string
     trend_text?: string
@@ -962,6 +978,8 @@ export interface XuScanRow extends XuSectorRow {
 }
 
 export interface XuScanResponse {
+    asof?: string
+    stale?: string[]
     industries: string[]
     top_n: number
     count: number
@@ -970,6 +988,14 @@ export interface XuScanResponse {
     summary: Array<{ industry: string; total: number; s100: number; s70: number; dunhua: number; lead: string }>
     first_tier: XuScanRow[]
     second_tier: XuScanRow[]
+    updated?: string
+}
+
+export interface XuStockFavoritesSnapshot {
+    favorites?: Array<{ code: string; name: string; industry?: string }>
+    items: Record<string, { asof?: string; bottom_status?: string; position?: string; td_text?: string }>
+    quotes?: Record<string, { price: number; pct: number; time: string }>
+    quote_source?: string
     updated?: string
 }
 
@@ -1031,6 +1057,9 @@ export interface XuStockIndicator {
     asof?: string
     close?: number
     pct?: number
+    pct30?: number | null
+    pct60?: number | null
+    pct120?: number | null
     dif?: number
     dea?: number
     bar?: number
@@ -1185,6 +1214,39 @@ export interface XuCurvesResponse {
     }>
     count: number
     top_n: number
+}
+
+export interface XuStockFundamentals {
+    code: string
+    report_date?: string | null
+    gross_margin?: number | null
+    net_margin?: number | null
+    roe?: number | null
+    ocf_to_profit?: number | null
+    revenue?: number | null
+    net_profit?: number | null
+    balance?: {
+        report_date?: string
+        accounts_receivable?: number | null
+        accounts_receivable_yoy?: number | null
+        contract_liabilities?: number | null
+        contract_liabilities_yoy?: number | null
+    }
+    cash_flow?: {
+        report_date?: string
+        ocf?: number | null
+        capex?: number | null
+        free_cash_flow?: number | null
+        financing_cf?: number | null
+        equity_raised?: number | null
+        borrowings?: number | null
+        dividend_interest_paid?: number | null
+    }
+    dividends?: { latest_date?: string | null; latest_cash_per_10?: number | null; latest_progress?: string | null }
+    repurchase?: { count?: number; completed_amount?: number; latest_date?: string | null; latest_progress?: string | null }
+    notes?: string[]
+    updated?: string
+    error?: string
 }
 
 export interface XuPortfolioItem extends XuStockResponse {

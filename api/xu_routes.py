@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from tradingagents.xu import service as xu
+from tradingagents.xu.portfolio_screen import MAX_HOLDINGS, ScreenPlan, run_screen, screen_prompt
 
 router = APIRouter(prefix="/v1/xu", tags=["xu"])
 
@@ -28,6 +29,34 @@ class XuPortfolioSaveRequest(BaseModel):
 
     tokens: list[str] = Field(default_factory=list)
     merge: bool = True
+
+
+class XuPortfolioScreenRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=300)
+    tokens: list[str] | None = Field(default=None, max_length=MAX_HOLDINGS)
+
+
+class XuPortfolioScreenRunRequest(BaseModel):
+    plan: ScreenPlan
+    tokens: list[str] | None = Field(default=None, max_length=MAX_HOLDINGS)
+
+
+@router.post("/portfolio/screen")
+def xu_portfolio_screen(req: XuPortfolioScreenRequest) -> dict:
+    """Run a recognized prompt or return a model-generated plan for review."""
+    try:
+        return screen_prompt(req.prompt, req.tokens)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/portfolio/screen/run")
+def xu_portfolio_screen_run(req: XuPortfolioScreenRunRequest) -> dict:
+    """Execute a reviewed plan using local daily data only."""
+    try:
+        return run_screen(req.plan, req.tokens)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 class XuHolding(BaseModel):
@@ -103,13 +132,13 @@ def xu_sector_rotation(days: int = 60, start: Optional[str] = None, end: Optiona
 
 @router.get("/refresh-status")
 def xu_refresh_status() -> dict:
-    """页面数据定时刷新状态（每 2 小时自动刷新缓存）。"""
+    """页面数据定时刷新状态（08:00–20:00 每 10 分钟自动刷新缓存）。"""
     return xu.refresh_status()
 
 
 @router.post("/refresh-caches")
 def xu_refresh_caches() -> dict:
-    """手动立即刷新页面数据缓存（默认每 2 小时自动执行）。"""
+    """手动立即刷新页面数据缓存（默认 08:00–20:00 每 10 分钟自动执行）。"""
     try:
         return xu.refresh_page_caches()
     except Exception as e:  # noqa: BLE001
@@ -124,7 +153,7 @@ def xu_volume_pool() -> dict:
 
 @router.post("/volume-pool/refresh")
 def xu_volume_pool_refresh(use_llm: bool = True) -> dict:
-    """手动触发自选股池维护（默认每天 06:00 自动执行）。"""
+    """手动触发自选股池维护（默认 08:00–20:00 每 10 分钟自动执行）。"""
     try:
         return xu.volume_pool_refresh(use_llm=use_llm)
     except Exception as e:  # noqa: BLE001
@@ -200,6 +229,17 @@ def xu_sector_curve(industry: str, top_n: Optional[int] = None, asof: Optional[s
         raise HTTPException(status_code=502, detail=f"板块曲线失败：{e}") from e
 
 
+@router.get("/periods/{code}")
+def xu_periods(code: str) -> dict:
+    """指数用带交易所前缀的代码；股票用六位代码。"""
+    try:
+        return xu.period_review(code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 @router.get("/stock/{code}")
 def xu_stock(code: str, force: bool = False) -> dict:
     """个股徐氏结构全量分析（钝化/70%/100%/纠错/九转/均线/反弹框）。"""
@@ -207,6 +247,26 @@ def xu_stock(code: str, force: bool = False) -> dict:
         return xu.stock_analysis(code, force=force)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=404, detail=f"个股分析失败：{e}") from e
+
+
+@router.get("/stock/{code}/quote")
+def xu_stock_quote(code: str) -> dict:
+    """个股行情与估值快照（总/流通市值、PE动、PB）。"""
+    try:
+        return xu.stock_quote(code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/stock/{code}/fundamentals")
+def xu_stock_fundamentals(code: str, force: bool = False) -> dict:
+    """个股基本面摘要（毛利率、净利率、ROE、应收/合同负债、现金流与股东回报）。"""
+    try:
+        return xu.stock_fundamentals(code, force=force)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"基本面获取失败：{exc}") from exc
 
 
 @router.get("/stock/{code}/candles")
@@ -225,10 +285,32 @@ def xu_stock_favorites() -> dict:
     return xu.stock_favorites()
 
 
+@router.get("/stock-favorites/indicators")
+def xu_stock_favorite_indicators(force: bool = False) -> dict:
+    return xu.stock_favorite_indicators(force=force)
+
+
 @router.post("/stock-favorites")
 def xu_add_stock_favorites(req: XuStockFavoritesRequest) -> dict:
     try:
         return xu.add_stock_favorites([{"code": item.code, "name": item.name} for item in req.items])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+class XuStockNoteRequest(BaseModel):
+    text: str = Field(default="", max_length=5000)
+
+
+@router.get("/stock-notes")
+def xu_stock_notes() -> dict:
+    return xu.stock_notes()
+
+
+@router.put("/stock-notes/{code}")
+def xu_save_stock_note(code: str, req: XuStockNoteRequest) -> dict:
+    try:
+        return xu.save_stock_note(code, req.text)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -252,11 +334,13 @@ def xu_scan(top_n: int = 40, industries: Optional[str] = None, force: bool = Fal
 
 @router.post("/digest")
 def xu_digest(asof: Optional[str] = None) -> dict:
-    """生成持仓日报（趋势形成 / 底部钝化出现 / 底部结构形成，含行业）并写入 reports。"""
+    """生成持仓日报（双向趋势变化 / 底部钝化出现 / 底部结构形成或确认）。"""
     try:
         from tradingagents.xu import digest as xu_digest_mod
 
         return xu_digest_mod.generate_digest(asof)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"生成持仓日报失败：{e}") from e
 
@@ -297,6 +381,37 @@ def xu_memo_clear(prefix: Optional[str] = None) -> dict:
 def xu_portfolio_saved() -> dict:
     """读取服务端保存的持仓清单。"""
     return xu.saved_portfolio()
+
+
+class XuInspectionHoldingsRequest(BaseModel):
+    items: list[XuStockFavorite] = Field(default_factory=list)
+
+
+@router.get("/inspection-holdings")
+def xu_inspection_holdings() -> dict:
+    """个股检查右侧的独立持仓列表（不同步 portfolio.json）。"""
+    return xu.inspection_holdings()
+
+
+@router.post("/inspection-holdings")
+def xu_add_inspection_holdings(req: XuInspectionHoldingsRequest) -> dict:
+    try:
+        return xu.add_inspection_holdings([{"code": item.code, "name": item.name} for item in req.items])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.delete("/inspection-holdings")
+def xu_clear_inspection_holdings() -> dict:
+    return xu.clear_inspection_holdings()
+
+
+@router.delete("/inspection-holdings/{code}")
+def xu_delete_inspection_holding(code: str) -> dict:
+    try:
+        return xu.delete_inspection_holding(code)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.post("/portfolio/saved")

@@ -313,8 +313,18 @@ def ranked_industries(universe: list[dict], top_n: int = DEFAULT_TOP_N) -> dict[
 def catalog(snapshot: dict, top_n: int = DEFAULT_TOP_N) -> dict:
     """行业列表（东财二级，仅含沪深主板可交易股票的行业）。"""
     ranked = ranked_industries(snapshot.get("universe") or [], top_n=top_n)
+    cap_by_ind: dict[str, float] = {}
+    universe = snapshot.get("universe") or []
+    if universe:
+        cap_df = pd.DataFrame(universe)
+        if not cap_df.empty and {"industry", "mktcap"}.issubset(cap_df.columns):
+            cap_df["mktcap"] = pd.to_numeric(cap_df["mktcap"], errors="coerce").fillna(0.0)
+            cap_by_ind = cap_df.groupby("industry")["mktcap"].sum().to_dict()
     rows = [
-        {"industry": ind, "members": v["members"], "selected": len(v["stocks"])}
+        {
+            "industry": ind, "members": v["members"], "selected": len(v["stocks"]),
+            "mktcap": round(float(cap_by_ind.get(ind, 0) or 0), 2),
+        }
         for ind, v in sorted(ranked.items(), key=lambda kv: -kv[1]["members"])
     ]
     return {

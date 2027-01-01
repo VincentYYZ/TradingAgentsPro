@@ -1,16 +1,18 @@
 import { useLayoutEffect, useRef } from 'react'
 import { X } from 'lucide-react'
 import XuStockCandles from '@/components/XuStockCandles'
+import XuStockValuation from '@/components/XuStockValuation'
 
 export interface XuStockCandleTarget {
     code: string
     name: string
 }
 
-export default function XuStockCandleModal({ target, onClose, onInspect }: {
+export default function XuStockCandleModal({ target, onClose, onInspect, refreshKey }: {
     target: XuStockCandleTarget
     onClose: () => void
     onInspect: (code: string) => void
+    refreshKey?: number
 }) {
     const dialogRef = useRef<HTMLDialogElement>(null)
 
@@ -31,7 +33,7 @@ export default function XuStockCandleModal({ target, onClose, onInspect }: {
             className="w-[calc(100%-2rem)] max-w-5xl max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-4 shadow-xl backdrop:bg-slate-950/60 dark:bg-slate-900"
             onCancel={e => { e.preventDefault(); onClose() }}
             onClick={e => { if (e.target === e.currentTarget) onClose() }}>
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
                 <h2 id="xu-candle-dialog-title" className="text-lg font-semibold text-slate-900 dark:text-slate-100">
                     {target.name} <span className="font-mono text-sm text-slate-400">{target.code}</span>
                 </h2>
@@ -43,7 +45,8 @@ export default function XuStockCandleModal({ target, onClose, onInspect }: {
                     </button>
                 </div>
             </div>
-            <XuStockCandles code={target.code} />
+            <XuStockValuation code={target.code} refreshKey={refreshKey} />
+            <XuStockCandles code={target.code} refreshKey={refreshKey} />
         </dialog>
     )
 }

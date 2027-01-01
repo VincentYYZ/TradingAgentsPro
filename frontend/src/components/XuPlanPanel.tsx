@@ -114,8 +114,8 @@ export default function XuPlanPanel({ onStock }: { onStock: (code: string) => vo
                 </fieldset>
                 <details className="text-xs text-slate-500 leading-6">
                     <summary className="cursor-pointer">筛选与风控口径 · 数值阈值是模型参数，不是老师实盘指令</summary>
-                    <p>短线绿：优先区间跌幅大的行业，观察底部结构和缩量超跌（跌幅至少 15%、净跌幅占路径至少 45%、5/20 量比低于 1）。超跌本身不触发新增。</p>
-                    <p>短线红：优先区间涨幅大的行业，检查上涨后的 20 日横盘突破（振幅不超 10%）、5/10/20/30 日均线集结（间距不超 3%）及当日过趋势。大阳线实体至少 3%。</p>
+                    <p>短线绿：优先区间跌幅大的行业，观察底部结构和缩量超跌（从区间收盘高点回落至少 15%、净跌幅占路径至少 45%、5/20 均量比低于 1）。单独超跌或钝化加 9 仅观察，转折或短线翻红才触发。</p>
+                    <p>短线红：优先区间涨幅大的行业，检查上涨后的 20 日横盘突破（振幅不超 10%）、突破前 5/10/20/30 日均线集结（间距不超 3%）及当日过趋势。大阳线实体至少 3%。</p>
                     <p>按行业市值前 N 只筛选。新信号依行业与个股区间排名分配；单股、行业上限只约束新增。已有仓位先退出再按比例压缩，卖出未确认不腾出额度。</p>
                     <p>10% 止损用日内低点回看，入场日只用收盘。三倍止盈以上证入场日收盘近似，同期上证须上涨。未填日期仅看最后一日低点。不是实时监控，需另核重大利空、分时结构和成交条件。</p>
                 </details>
@@ -124,7 +124,7 @@ export default function XuPlanPanel({ onStock }: { onStock: (code: string) => vo
             {result && b && <>
                 <section className="card space-y-3">
                     <div className="flex flex-wrap items-baseline justify-between gap-2">
-                        <h3 className="font-medium">上证 {result.market.close} · {result.market.trend} · {result.strong ? '强势筛选' : '弱势筛选'}</h3>
+                        <h3 className="font-medium">上证 {result.market.close} · {result.market.trend} · {result.strong ? '强势筛选' : '弱势筛选'}（短线模型）</h3>
                         <span className="text-xs text-slate-500">{result.start} 至 {result.asof} 收盘</span>
                     </div>
                     <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 tabular-nums">

@@ -25,11 +25,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 import pandas as pd
 
-from tradingagents.xu.datasource import batch_klines, fetch_kline, fetch_stock_list, to_tencent_symbol
+from tradingagents.xu.datasource import batch_klines, completed_days, fetch_kline, fetch_stock_list, to_tencent_symbol
 from tradingagents.xu.scan import forward_test, fwd_display, sim_display, simulate_rules
 from tradingagents.xu.sectors import load_sw_cache
 from tradingagents.xu.service import _cache_dir, get_config, resolve_token, saved_portfolio
-from tradingagents.xu.xu_rules import analyze
+from tradingagents.xu.xu_rules import analyze, display_status
 
 STATUS_TEXT = {"100": "100%", "70": "70%", "dunhua": "钝化", "invalid": "失效", "idle": "未触发", "none": "—"}
 
@@ -65,9 +65,10 @@ def main() -> None:
 
     klines = batch_klines([to_tencent_symbol(c) for c in codes], cache / "kline", "day",
                           cfg["data"].get("kline_count", 320), cfg["data"].get("kline_cache_hours", 6),
-                          cfg["data"].get("fetch_workers", 10))
+                          cfg["data"].get("fetch_workers", 10), qfq=True)
+    klines = {sym: completed_days(df) for sym, df in klines.items() if df is not None}
 
-    calendar = [str(d)[:10] for d in fetch_kline("sh000001", "day", 800)["date"]]
+    calendar = [str(d)[:10] for d in completed_days(fetch_kline("sh000001", "day", 800))["date"]]
     points = [d for d in calendar if d >= args.start][::args.step]
     if args.windows:
         points = points[:args.windows]
@@ -85,7 +86,7 @@ def main() -> None:
             if pos + 1 < args.min_bars or str(dates[pos])[:10] != asof:
                 continue
             df_full = df.reset_index(drop=True)
-            res = analyze(df_full.iloc[: pos + 1].reset_index(drop=True), code_name.get(code, code), code)
+            res = analyze(df_full.iloc[: pos + 1].tail(320), code_name.get(code, code), code)
             ch = res["channel"]
             if ch["short"]["state"] != "红":  # 只汇总"过趋势"的
                 continue
@@ -99,8 +100,8 @@ def main() -> None:
                 "回测点": asof,
                 "代码": code, "名称": res["name"], "行业": sw.get(code),
                 "现价": res["close"], "涨跌%": res["pct"],
-                "底部结构": STATUS_TEXT.get(b["status"], b["status"]),
-                "顶部结构": STATUS_TEXT.get(res["top"]["status"], res["top"]["status"]),
+                "底部结构": STATUS_TEXT.get(display_status(b), "已纠错"),
+                "顶部结构": STATUS_TEXT.get(display_status(res["top"]), "已纠错"),
                 "趋势": f"{ch['long']['state']}+{ch['short']['state']}",
                 "仓位": ch["position"],
                 "纠错线": b.get("correction_line"),
@@ -108,7 +109,7 @@ def main() -> None:
                 "建议": res.get("advice"),
                 f"回测{args.fwd}日": fwd_cell, "回测详情": fwd_detail,
                 f"模拟{sim_horizon}日": sim_cell, "模拟详情": sim_detail,
-                "_fwd": fwd["pct"], "_sim": sim["sys_pct"],
+                "_fwd": fwd["pct"], "_sim": sim["sys_pct"] if sim else None,
             })
         print(f"[{pi}/{len(points)}] 回测点 {asof}：过趋势 {hits} 只", flush=True)
 

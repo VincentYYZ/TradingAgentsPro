@@ -9,7 +9,7 @@
     · 只差 DIF 条件的段 → 跳过继续向前（该峰值的钝化不成立）
 - 结构 70%：钝化状态下 DIF 转折；结构 100%：金叉/死叉（角线翻色）
 - 纠错：70% 阶段 DIF 反向 -> 纠错；100% 阶段收盘价创新低/新高 -> 纠错
-- 失效线：参照段极值处的 DIF（跌破则该参照的钝化消失）
+- 失效线：邻峰或隔峰独立的 DIF 极值，不要求与收盘极值同日
 - 级别：时间跨度（两低点间交易日数）+ 下跌速度（速度越缓级别越大）
 
 移植自 xu-agent（`xuagent/xu_rules.py`），并补充：
@@ -35,9 +35,12 @@ from .indicators import (
     trunc_sig2,
 )
 
-MAX_REFS = 4   # 最多展示的参照段数量（由近到远）
-SCAN_BARS = 200  # 向前搜索参照段的窗口（约 9 个月，避免引用过老的峰值）
-MAX_SKIP = 3     # 连续 N 个「价格新高/低但 DIF 不配合」的峰值后停止回看（对应"钝化可间隔峰值"的合理上限）
+MAX_REFS = 2  # 8.1：邻峰，或中间隔一个同色峰
+
+
+def _stamp(date) -> str:
+    stamp = pd.Timestamp(date)
+    return stamp.isoformat(sep=" ", timespec="minutes") if stamp.hour or stamp.minute else stamp.date().isoformat()
 
 
 def _extreme_in_seg(seg: dict, values, closes, dif, mode: str) -> dict:
@@ -46,9 +49,11 @@ def _extreme_in_seg(seg: dict, values, closes, dif, mode: str) -> dict:
     extreme = np.min if mode == "low" else np.max
     locate = np.argmin if mode == "low" else np.argmax
     ci = s + int(locate(closes[s : e + 1]))
+    di = s + int(locate(dif[s : e + 1]))
     return {
         "idx": ci, "ci": ci, "ext": float(extreme(values[s : e + 1])), "ext_close": float(closes[ci]),
-        "ext_dif": float(dif[ci]), "close_dif": float(dif[ci]), "seg_dif_ext": float(extreme(dif[s : e + 1])),
+        "dif_idx": di, "ext_dif": float(dif[di]), "close_dif": float(dif[ci]),
+        "seg_dif_ext": float(dif[di]),
     }
 
 
@@ -59,8 +64,8 @@ def _level_label(span_days: int, slow: bool, survive_bars: int | None = None) ->
         lv = "中等级别"
     else:
         lv = "小级别"
-    extra = f"，约可维持 {survive_bars} 个交易日" if survive_bars is not None else ""
-    return f"{lv}（跨度 {span_days} 个交易日，当前下跌{'较缓' if slow else '较急'}{extra}）"
+    extra = f"，线性估计剩余 {survive_bars} 根" if survive_bars is not None else ""
+    return f"模型估计{lv}（跨度 {span_days} 根，本段{'较缓' if slow else '较急'}{extra}）"
 
 
 def _scan_side(df: pd.DataFrame, dif, bar, runs: list[dict], side: str) -> dict:
@@ -84,19 +89,19 @@ def _scan_side(df: pd.DataFrame, dif, bar, runs: list[dict], side: str) -> dict:
 
     cur = segs[-1]
     cur_ext = _extreme_in_seg(cur, values, closes, dif, mode)
-    out["cur_ext"] = {**cur_ext, "date": str(dates[cur_ext["idx"]])[:10]}
-    if cur["end"] - cur["start"] + 1 < 2:  # 最新同色角线需 ≥2 根
+    out["cur_ext"] = {**cur_ext, "date": _stamp(dates[cur_ext["idx"]])}
+    colored = np.flatnonzero(bar[cur["start"]:cur["end"] + 1]) + cur["start"]
+    if len(colored) < 2:
         out["label"] = "无结构（最新角线不足 2 根）"
         return out
 
     # ---------- 向前搜索参照段 ----------
     refs: list[dict] = []
     floor: dict | None = None
-    n_total = len(df)
-    skipped = 0
-    for seg in reversed(segs[:-1]):
-        if seg["end"] < n_total - SCAN_BARS:
-            break
+    invalid_ref = None
+    s = cur["start"]
+    # 价格突破与 DIF 不破必须同时存在，不能用后来的新低倒填之前的转折日。
+    for distance, seg in enumerate(reversed(segs[-MAX_REFS - 1:-1]), 1):
         r = _extreme_in_seg(seg, values, closes, dif, mode)
         if side == "bottom":
             price_new = cur_ext["ext_close"] < r["ext_close"]
@@ -106,28 +111,34 @@ def _scan_side(df: pd.DataFrame, dif, bar, runs: list[dict], side: str) -> dict:
             dif_ok = dif_ge(r["ext_dif"], cur_ext["ext_dif"])
         item = {
             "idx": r["idx"], "seg_start_idx": seg["start"], "seg_end_idx": seg["end"],
-            "seg_start": str(dates[seg["start"]])[:10],
-            "seg_end": str(dates[seg["end"]])[:10],
+            "seg_start": _stamp(dates[seg["start"]]),
+            "seg_end": _stamp(dates[seg["end"]]),
             "ext": r["ext"], "ext_close": r["ext_close"],
             "ext_dif": r["ext_dif"], "ext_dif_ext": r["seg_dif_ext"],
-            "ext_date": str(dates[r["idx"]])[:10],
+            "ext_date": _stamp(dates[r["idx"]]), "dif_date": _stamp(dates[r["dif_idx"]]),
+            "distance": distance, "close_dif": r["close_dif"],
             "price_new": bool(price_new), "dif_ok": bool(dif_ok),
         }
-        if price_new and dif_ok:
-            refs.append(item)
-            if len(refs) >= MAX_REFS:
-                break
-        elif not price_new:
+        if not price_new:
             # 价格还没跌破/涨破 -> 这是"地板"，停止搜索
             floor = item
             break
+        prices = closes[s:cur["end"] + 1]
+        crossed = prices < r["ext_close"] if side == "bottom" else prices > r["ext_close"]
+        start = max(int(colored[1]), s + int(np.flatnonzero(crossed)[0]))
+        item["start_idx"] = start
+        if dif_ok:
+            refs.append(item)
         else:
-            # price_new 成立但 DIF 条件不满足 -> 跳过该峰值继续向前（有上限）
-            skipped += 1
-            if skipped > MAX_SKIP:
-                break
+            extreme = np.min if side == "bottom" else np.max
+            first = float(extreme(dif[s:start + 1]))
+            was_valid = dif_ge(first, r["ext_dif"]) if side == "bottom" else dif_ge(r["ext_dif"], first)
+            if was_valid:
+                invalid_ref = invalid_ref or item
 
     # ---------- 未触发（地板）状态 ----------
+    if not refs and invalid_ref:
+        refs.append(invalid_ref)
     if not refs:
         if floor is not None:
             out.update({
@@ -145,47 +156,28 @@ def _scan_side(df: pd.DataFrame, dif, bar, runs: list[dict], side: str) -> dict:
 
     # ---------- 钝化成立 ----------
     primary = refs[0]  # 最近的参照
-    s = cur["start"]
-    seg_dif = dif[s : cur["end"] + 1]
-    k = int(np.argmin(seg_dif)) if side == "bottom" else int(np.argmax(seg_dif))
-    dif_ext_idx = s + k
+    start = primary["start_idx"]
+    out["dunhua_date"] = _stamp(dates[start])
 
     # DIF 转折（按两位有效数字 trunc_sig2 判定 70%）+ 70% 阶段反向纠错 + 金叉/死叉（100%）
-    ext_sig = trunc_sig2(float(dif[dif_ext_idx]))
     turned, turn_idx = False, None
     golden, golden_idx = False, None
     rev_corrected = False
-    peak_sig = trough_sig = None
-
-    for j in range(dif_ext_idx + 1, len(dif)):
+    previous = trunc_sig2(float(dif[start]))
+    for j in range(start + 1, len(dif)):
         flipped = (side == "bottom" and bar[j] > 0) or (side == "top" and bar[j] < 0)
         sig_j = trunc_sig2(float(dif[j]))
-        if not turned:
-            if (side == "bottom" and sig_j > ext_sig) or (side == "top" and sig_j < ext_sig):
-                turned, turn_idx = True, j
-                peak_sig = sig_j
-            elif flipped:
-                turned, turn_idx = True, j
-                golden, golden_idx = True, j
-                break
-        else:
-            if flipped:
-                golden, golden_idx = True, j
-                rev_corrected = False
-                break
-            if not rev_corrected:
-                if (side == "bottom" and sig_j > peak_sig) or (side == "top" and sig_j < peak_sig):
-                    peak_sig = sig_j
-                elif (side == "bottom" and sig_j < peak_sig) or (side == "top" and sig_j > peak_sig):
-                    rev_corrected = True
-                    trough_sig = sig_j
-            else:
-                if (side == "bottom" and sig_j < trough_sig) or (side == "top" and sig_j > trough_sig):
-                    trough_sig = sig_j
-                elif (side == "bottom" and sig_j > trough_sig) or (side == "top" and sig_j < trough_sig):
-                    rev_corrected = False
-                    turn_idx = j
-                    peak_sig = sig_j
+        delta = (sig_j - previous) if side == "bottom" else (previous - sig_j)
+        previous = sig_j
+        if flipped:
+            if not turned or rev_corrected:
+                turn_idx = j
+            turned, golden, golden_idx, rev_corrected = True, True, j, False
+            break
+        if delta > 0 and (not turned or rev_corrected):
+            turned, turn_idx, rev_corrected = True, j, False
+        elif delta < 0 and turned:
+            rev_corrected = True
 
     # 失效线校验：在当前角线段内（至金叉/死叉完成前，若未完成则至最新一根）是否曾经跌破/突破失效线
     end_limit = golden_idx if golden else len(dif) - 1
@@ -215,7 +207,9 @@ def _scan_side(df: pd.DataFrame, dif, bar, runs: list[dict], side: str) -> dict:
         status, label = "invalid", f"钝化消失（DIF {'跌破' if side == 'bottom' else '突破'}失效线）"
         rev_corrected = False
     elif golden:
-        status, label = "100", "★结构 100%（金叉/死叉完成）"
+        status, label = "100", "结构 100%（反向角线确认）"
+    elif rev_corrected:
+        status, label = "70", "原结构 70% 已纠错，回到钝化，等待再次转折"
     elif turned:
         status, label = "70", "结构 70%（DIF 已转折，等金叉/死叉补足）"
     else:
@@ -248,9 +242,10 @@ def _scan_side(df: pd.DataFrame, dif, bar, runs: list[dict], side: str) -> dict:
         "ref": primary, "refs": refs,
         "fail_line": fail_line, "fail_line2": fail_line2, "buffer": buffer,
         "survive_bars": survive_bars,
-        "turned": turned, "turn_date": str(dates[turn_idx])[:10] if turn_idx else None,
+        "turned": turned, "turn_date": _stamp(dates[turn_idx]) if turn_idx else None,
+        "age_bars": len(dif) - turn_idx if turn_idx and alive and not rev_corrected else None,
         "rev_corrected": bool(rev_corrected),
-        "golden": golden, "golden_date": str(dates[golden_idx])[:10] if golden_idx else None,
+        "golden": golden, "golden_date": _stamp(dates[golden_idx]) if golden_idx else None,
         "correction_line": correction_line if status == "100" else None, "end_idx": int(end_idx),
         "level": _level_label(span_days, slow, survive_bars), "span_days": span_days,
         "deeper_refs": [
@@ -266,9 +261,15 @@ def active_structure(struct: dict) -> bool:
     return struct["status"] in ("70", "100") and not struct.get("corrected")
 
 
+def display_status(struct: dict) -> str:
+    if struct.get("corrected"):
+        return "dunhua" if struct.get("rev_corrected") else "corrected"
+    return struct.get("status", "none")
+
+
 def dunhua_nine(struct: dict, count: int) -> bool:
     """同一根上的钝化和第 9 次计数，不含九转延续。"""
-    return struct["status"] == "dunhua" and count == 9
+    return display_status(struct) == "dunhua" and count == 9
 
 
 def _is_corrected(side: str, struct: dict, closes) -> bool | None:
@@ -292,107 +293,47 @@ def _is_corrected(side: str, struct: dict, closes) -> bool | None:
 
 
 def _advice(bottom: dict, top: dict, channel: dict) -> str:
-    """建议（决策树）：顶部信号 → 底部信号 → 无结构时看趋势。"""
-    trend_red = (channel.get("short") or {}).get("state") == "红"
-    b_status, t_status = bottom.get("status"), top.get("status")
-    b_corr, t_corr = bottom.get("corrected"), top.get("corrected")
-    b_line, t_line = bottom.get("correction_line"), top.get("correction_line")
-
-    def _line(v) -> str:
-        return f"{float(v):.2f}" if v is not None else "—"
-
-    # ① 顶部信号优先
-    if t_status == "100":
-        if t_corr:
-            if trend_red:
-                return "⚠ 纠错买回：顶部信号已失效（不卖/买回）"
-            return "趋势离场/空仓：破短期趋势（趋势优先，等翻红再进）"
-        if trend_red:
-            return f"结构卖点：持有者先减/卖出（修边）；收盘创新高 {_line(t_line)} 即纠错"
-        return "卖出/离场：顶部结构100% + 趋势走弱"
-    if t_status == "70":
-        if t_corr:
-            if trend_red:
-                return "⚠ 70%已纠错：DIF 再次向上转折（仍处钝化，先买回/防双重顶）"
-            return "趋势离场/空仓：顶部70%已纠错但破短期趋势（等翻红再进）"
-        if trend_red:
-            return "减仓观察：顶部70%，等死叉；死叉前 DIF 转回向上即纠错"
-        return "减仓/离场：顶部70% + 趋势走弱"
-
-    # ② 底部信号
-    if b_status == "100":
-        if b_corr:
-            return "⚠ 信号失效：底部结构已纠错（收盘创新低），离场/等新结构"
-        if trend_red:
-            return "★共振买点：结构100% + 已过短期趋势（正常执行）"
-        return f"⚠ 逆势试错：小仓 + 严格纠错（纠错线 {_line(b_line)}）（过短期趋势再加）"
-    if b_status == "70":
-        if b_corr:
-            if trend_red:
-                return "⚠ 70%已纠错：DIF 再次向下转折（仍处钝化，暂减/等二次转折）"
-            return "⚠ 70%已纠错：DIF 再次向下转折（仍处钝化，离场/等二次转折）"
-        if trend_red:
-            return "底部结构70%：已过短期趋势，金叉前 DIF 转回向下即纠错"
-        return "⚠ 逆势试错：底部结构70%，金叉前 DIF 转回向下即纠错"
-    if b_status == "dunhua":
-        return "等待：底部钝化成立，等 DIF 转折"
-    if b_status == "invalid":
-        return "失效：钝化消失，等新结构"
-    if b_status == "idle":
-        return "观察：未触发（等跌破参照位）"
-
-    # ③ 无结构：看趋势
-    if trend_red:
-        return "趋势买点/持有：已过短期趋势（追突破；破位即离场）"
-    return "趋势离场/空仓：破短期趋势（趋势优先，等翻红再进）"
+    """仅陈述当前周期内发生的事件；个股技术状态不推导组合操作。"""
+    sides = (("顶部", top), ("底部", bottom))
+    if active_structure(top) and active_structure(bottom):
+        return "顶底结构并存，复核形成时间及纠错状态"
+    for side, state in sides:
+        if active_structure(state):
+            title = f"{side}结构{state['status']}%"
+            if not state.get("event"):
+                return f"{title} 存续（{state.get('turn_date') or '历史'} 转折），非当日新结构"
+            rule = ("DIF 反向转折即纠错" if state["status"] == "70" else
+                    f"收盘{'突破' if side == '顶部' else '跌破'} {state['correction_line']:.2f} 即纠错")
+            return f"{title} 本期{state['event']}；{rule}"
+    notes = []
+    for side, state in sides:
+        if state.get("corrected"):
+            notes.append(f"{side}结构{state['status']}%已纠错" + ("，仍处钝化" if state.get("rev_corrected") else ""))
+        elif state["status"] == "dunhua":
+            notes.append(side + "钝化，等待 DIF 转折")
+        elif state["status"] == "invalid":
+            notes.append(side + "钝化消失")
+    return "；".join(notes) or f"无新结构，通道基准{channel.get('position') or '无法确认'}"
 
 
 def _verdict(bottom: dict, top: dict, channel: dict) -> str:
-    """综合结论（含趋势语境）：结构买点带趋势判定（★买入信号 / ⚠ 逆势试错）。"""
-    trend_red = (channel.get("short") or {}).get("state") == "红"
-    position = channel.get("position", "空仓")
-    b, t = bottom.get("status"), top.get("status")
-
-    def _line(v) -> str:
-        return f"{float(v):.2f}" if v is not None else "—"
-
-    if t == "100":
-        return ("★卖出/减仓信号：顶部结构 100%" if not top.get("corrected")
-                else "顶部结构 100% 已纠错（信号失效）")
-    if t == "70":
-        if top.get("corrected"):
-            return "顶部结构 70% 已纠错（DIF 再次向上转折，仍处钝化）"
-        return "警惕：顶部结构 70%（等死叉）"
-    if b == "100":
-        if bottom.get("corrected"):
-            return "⚠ 信号失效：底部结构已纠错（收盘创新低）"
-        if trend_red:
-            return "★买入信号：底部结构 100%（钝化→转折→金叉全程走完）· 已过短期趋势"
-        return (f"⚠ 逆势试错（仓位：{position}）：底部结构 100% 但趋势未过，"
-                f"小仓 + 严格纠错（纠错线 {_line(bottom.get('correction_line'))}）")
-    if b == "70":
-        if bottom.get("corrected"):
-            return "⚠ 信号失效：底部结构 70% 已纠错（DIF 再次向下转折，仍处钝化）"
-        if trend_red:
-            return "底部结构 70%（DIF 已转折，待金叉确认）· 已过短期趋势"
-        return f"⚠ 逆势试错（趋势基准：{position}）：底部结构 70%，金叉前按 DIF 反向纠错"
-    if b == "dunhua":
-        return "等待：底部钝化成立，等 DIF 转折"
-    if b == "idle":
-        return "观察：" + bottom.get("label", "")
-    if b == "invalid":
-        return "失效：底部钝化消失，重新等待"
-    return "无底部结构信号"
+    return _advice(bottom, top, channel).replace("%已纠错", "% 已纠错") + "；" + channel_trend_text(channel)
 
 
 def analyze(df: pd.DataFrame, name: str = "", code: str = "") -> dict:
     """对单只股票/指数的日线做徐氏结构分析。df 需含 date/open/close/high/low/volume，升序。"""
-    df = df.dropna(subset=["close"]).reset_index(drop=True)
+    df = df.reset_index(drop=True)
+    if df.empty or df.date.isna().any() or not df.date.is_monotonic_increasing or df.date.duplicated().any():
+        raise ValueError("行情日期缺失、重复或未升序")
+    prices = df[["close", "high", "low"]].to_numpy(float)
+    if not np.isfinite(prices).all() or (prices <= 0).any():
+        raise ValueError("价格数据无效")
     closes = df["close"].to_numpy(float)
     highs = df["high"].to_numpy(float)
     lows = df["low"].to_numpy(float)
     vols = df["volume"].to_numpy(float)
     dates = df["date"].to_numpy()
+    asof = _stamp(dates[-1])
     dif, dea, bar = macd(closes)
     runs = bar_runs(bar)
 
@@ -400,22 +341,32 @@ def analyze(df: pd.DataFrame, name: str = "", code: str = "") -> dict:
     top = _scan_side(df, dif, bar, runs, "top")
     bottom["corrected"] = _is_corrected("bottom", bottom, closes)
     top["corrected"] = _is_corrected("top", top, closes)
+    for struct in (bottom, top):
+        struct["effective_status"] = display_status(struct)
+        if display_status(struct) == "corrected":
+            struct["label"] = "原结构已纠错，收盘越过原结构极值"
+            struct["age_bars"] = None
+        struct["event"] = None
+        if active_structure(struct):
+            if struct["turn_date"] == asof:
+                struct["event"] = "形成"
+            elif struct["golden_date"] == asof:
+                struct["event"] = "确认"
 
     channel = duokong_channel(highs, lows, closes, dates=dates)
     trend_red = channel["short"]["state"] == "红"
 
-    ma = {}
+    raw_ma = {}
     for w in (5, 10, 20, 30, 60, 120, 250):
         s = ma_series(closes, w)
-        ma[f"ma{w}"] = None if np.isnan(s[-1]) else round(float(s[-1]), 2)
-    bull = all(ma[k] for k in ("ma5", "ma10", "ma20", "ma30")) and (
-        ma["ma5"] > ma["ma10"] > ma["ma20"] > ma["ma30"]
-    )
-    above20 = ma["ma20"] is not None and closes[-1] > ma["ma20"]
-    above60 = ma["ma60"] is not None and closes[-1] > ma["ma60"]
+        raw_ma[w] = float(s[-1])
+    ma = {f"ma{w}": round(v, 2) if np.isfinite(v) else None for w, v in raw_ma.items()}
+    bull = raw_ma[5] > raw_ma[10] > raw_ma[20] > raw_ma[30]
+    above20 = closes[-1] > raw_ma[20]
+    above60 = closes[-1] > raw_ma[60]
 
-    v5 = float(vols[-5:].mean()) if len(vols) >= 5 else None
-    v20 = float(vols[-20:].mean()) if len(vols) >= 20 else None
+    v5 = float(vols[-5:].mean()) if len(vols) >= 5 and np.isfinite(vols[-5:]).all() else None
+    v20 = float(vols[-20:].mean()) if len(vols) >= 20 and np.isfinite(vols[-20:]).all() else None
 
     td_bottom = td_count(closes, "bottom")
     td_top = td_count(closes, "top")
@@ -433,12 +384,18 @@ def analyze(df: pd.DataFrame, name: str = "", code: str = "") -> dict:
 
     rebound_box = None
     cur_low = bottom.get("cur_ext", {}).get("ext") if bottom.get("cur_ext") else None
-    if last_high and cur_low:
-        hi = last_high["high"]
+    high_idx = None
+    if cur_low:
+        leg = next(seg for seg in reversed(runs) if seg["color"] == "绿")
+        low_idx = leg["start"] + int(np.argmin(lows[leg["start"]:leg["end"] + 1]))
+        high_idx = next((i for i in reversed(sw_highs) if i < low_idx), None)
+    if high_idx is not None:
+        hi = float(highs[high_idx])
         if hi > cur_low:
             rng = hi - cur_low
             rebound_box = {
-                "high": hi, "low": round(float(cur_low), 2),
+                "high": round(hi, 2), "low": round(float(cur_low), 2),
+                "high_date": _stamp(dates[high_idx]), "low_date": _stamp(dates[low_idx]),
                 "p25": round(cur_low + rng * 0.25, 2),
                 "p50": round(cur_low + rng * 0.50, 2),
                 "p75": round(cur_low + rng * 0.75, 2),
@@ -448,30 +405,37 @@ def analyze(df: pd.DataFrame, name: str = "", code: str = "") -> dict:
     if len(closes) >= 2:
         pct = round((closes[-1] / closes[-2] - 1) * 100, 2)
 
+    changes = [label + "翻" + channel[key]["state"] for key, label in (("short", "短线"), ("long", "长线"))
+               if channel[key].get("changed")]
+    trend_event = "、".join(changes)
+    structure_active = active_structure(bottom)
+    top_active = active_structure(top)
+    advice = _advice(bottom, top, channel)
+    verdict = _verdict(bottom, top, channel)
     if dunhua_nine(top, td_top) or dunhua_nine(bottom, td_bottom):
         side = "顶部" if td_top == 9 else "底部"
-        advice = f"{side}钝化加9：模拟信号，关注钝化是否消失"
-        verdict = f"{side}钝化与第9根同日出现，尚非结构确认，个股信号不决定总仓位"
-    else:
-        advice = _advice(bottom, top, channel)
-        verdict = _verdict(bottom, top, channel)
+        advice += f"；{side}钝化加9，非结构确认"
+        verdict += f"；{side}钝化与第9根同周期，需复核环境"
+    if trend_event:
+        advice = trend_event + "；" + advice
+        verdict = trend_event + "；" + verdict
 
     # 双路径（趋势为王，结构修边）
-    structure_active = active_structure(bottom)
     structure_path = ("结构✅" if structure_active
                       else ("结构⚠已纠错" if bottom["status"] in ("70", "100") else "结构—"))
     trend_path = "趋势✅" if trend_red else "趋势—"
-    active_path = "结构✅" if structure_active else ("趋势✅" if trend_red else "等待")
+    active_path = ("顶部风险" if top_active or dunhua_nine(top, td_top) else
+                   "结构✅" if structure_active else ("趋势✅" if trend_red else "等待"))
 
     return {
         "code": code, "name": name,
-        "asof": str(df["date"].iloc[-1])[:10],
+        "asof": asof, "trend_event": trend_event, "bars": len(df),
         "close": round(float(closes[-1]), 2),
         "pct": pct,
         "dif": round(float(dif[-1]), 3),
         "dea": round(float(dea[-1]), 3),
-        "bar": round(float(bar[-1]), 3),
-        "bar_color": "红" if bar[-1] > 0 else "绿",
+        "bar": round(float(bar[-1]), 8),
+        "bar_color": "红" if bar[-1] > 0 else "绿" if bar[-1] < 0 else "零",
         "dif_sig2": sig2(float(dif[-1])),
         "bottom": bottom,
         "top": top,
@@ -480,6 +444,8 @@ def analyze(df: pd.DataFrame, name: str = "", code: str = "") -> dict:
         "above20": bool(above20),
         "above60": bool(above60),
         "vol_ratio_5_20": round(v5 / v20, 2) if v5 and v20 else None,
+        "volume_ratio": (round(float(vols[-1] / vols[-6:-1].mean()), 2)
+                         if len(vols) >= 6 and np.isfinite(vols[-6:]).all() and (vols[-6:] > 0).all() else None),
         "td_bottom": td_bottom,
         "td_top": td_top,
         "td_text": td_display(td_bottom, td_top),
@@ -500,15 +466,16 @@ def analyze(df: pd.DataFrame, name: str = "", code: str = "") -> dict:
 def summarize_row(res: dict) -> dict:
     """把 analyze 结果压成一行（扫描表格用）。"""
     b, t = res["bottom"], res["top"]
-    status_map = {"100": "100%", "70": "70%", "dunhua": "钝化", "invalid": "失效", "idle": "未触发", "none": "—"}
+    status_map = {"100": "100%", "70": "70%", "dunhua": "钝化", "corrected": "已纠错",
+                  "invalid": "失效", "idle": "未触发", "none": "—"}
     return {
         "代码": res.get("code", ""),
         "名称": res["name"],
         "现价": res["close"],
         "涨跌%": res["pct"],
         "状态": res["verdict"],
-        "底部结构": status_map[b["status"]],
-        "顶部结构": status_map[t["status"]],
+        "底部结构": status_map[display_status(b)],
+        "顶部结构": status_map[display_status(t)],
         "DIF": res["dif"],
         "失效线": b.get("fail_line"),
         "级别": b.get("level", ""),

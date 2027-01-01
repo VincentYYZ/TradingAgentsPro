@@ -59,24 +59,17 @@ def trunc_sig2(x: float) -> float:
 
 
 def dif_ge(a: float, b: float) -> bool:
-    """DIF「不创新低」比较：数值比较 + 同数量级时按两位有效数字容忍（徐老师取两位数的本意）。"""
-    if b is None or a is None:
-        return False
-    if a >= b:
-        return True
-    if a == 0 or b == 0:
-        return False
-    ratio = abs(a) / abs(b)
-    if 0.1 <= ratio <= 10:
-        unit = 10 ** (math.floor(math.log10(abs(b))) - 1)  # 第二位的单位
-        return a >= b - 0.5 * unit
-    return False
+    """钝化、转折和纠错统一截取两位有效数，保留符号和数量级。"""
+    return (a is not None and b is not None and math.isfinite(a) and math.isfinite(b)
+            and trunc_sig2(a) >= trunc_sig2(b))
 
 
 def bar_runs(bar) -> list[dict]:
     """红绿角线段：[{'color': '红'/'绿', 'start': i, 'end': j}, ...]"""
     runs, cur = [], None
     for i, v in enumerate(bar):
+        if v == 0:  # 零柱既不算确认根数，也不把同色峰隔开
+            continue
         c = "红" if v > 0 else "绿"
         if cur is None or cur["color"] != c:
             if cur:
@@ -101,7 +94,11 @@ def td_count(closes, direction: str = "bottom", ref: int = 4) -> int:
         else:
             break
         i -= 1
-    return cnt
+    # 8.4：第一根之前必须是反向比较；窗口截断、相等都不足以确认起点。
+    if i < ref or not cnt:
+        return 0
+    opposite = closes[i] > closes[i - ref] if direction == "bottom" else closes[i] < closes[i - ref]
+    return cnt if opposite else 0
 
 
 def ma_series(closes, n: int) -> np.ndarray:
@@ -135,7 +132,7 @@ def swing_points(values, order: int = 4, lookback: int = 200, mode: str = "low")
 def _channel_side(upper: np.ndarray, lower: np.ndarray, closes: np.ndarray,
                   up_state: str, down_state: str) -> dict:
     """滞回状态机：收盘站上上轨 -> 翻多；跌破下轨 -> 翻空；通道内保持原状态。"""
-    state, since = None, None
+    state, since, previous = None, None, None
     for i in range(len(closes)):
         c = float(closes[i])
         new = None
@@ -144,8 +141,8 @@ def _channel_side(upper: np.ndarray, lower: np.ndarray, closes: np.ndarray,
         elif c < lower[i]:
             new = down_state
         if new and new != state:
-            state, since = new, i
-    return {"state": state, "since": since}
+            previous, state, since = state, new, i
+    return {"state": state, "since": since, "previous": previous}
 
 
 def duokong_channel(highs, lows, closes, dates=None,
@@ -169,7 +166,7 @@ def duokong_channel(highs, lows, closes, dates=None,
     long = _channel_side(u90, l90, closes, "粉", "蓝")
 
     def _side_info(side: dict, upper: float, lower: float, up_state: str, down_state: str) -> dict:
-        state = side["state"] or down_state  # 从未触发过 -> 按空头侧处理
+        state = side["state"] or "未知"
         passed = state == up_state
         if passed:
             flip_to, flip_gap = down_state, (close - lower) / close * 100 if close else 0.0
@@ -178,7 +175,8 @@ def duokong_channel(highs, lows, closes, dates=None,
         since = side["since"]
         return {
             "upper": round(float(upper), 2), "lower": round(float(lower), 2),
-            "state": state, "since": since,
+            "state": state, "since": since, "previous": side["previous"],
+            "changed": since == len(closes) - 1 and side["previous"] is not None,
             "since_date": (str(dates_arr[since])[:10] if (since is not None and dates_arr is not None) else None),
             "flip_to": flip_to, "flip_gap": round(float(flip_gap), 2),
         }
@@ -188,14 +186,14 @@ def duokong_channel(highs, lows, closes, dates=None,
 
     key = f"{long_info['state']}{short_info['state']}"
     pos_map = {"粉红": ("满仓", 1.0), "粉绿": ("6成", 0.6), "蓝红": ("4成", 0.4), "蓝绿": ("空仓", 0.0)}
-    position, pct = pos_map.get(key, ("空仓", 0.0))
+    position, pct = pos_map.get(key, ("无法确认", None))
 
     return {
         "close": round(close, 2),
         "short": short_info, "long": long_info,
         "short_span": short_span, "long_span": long_span,
         "position": position, "position_pct": pct,
-        "note": "仿交易师口径：EMA(H,25)/EMA(L,25) 与 EMA(H,90)/EMA(L,90)",
+        "note": f"模型近似：EMA(H/L,{short_span}) 与 EMA(H/L,{long_span})，非原版通道或实际仓位",
     }
 
 
@@ -218,6 +216,8 @@ def td_display(bottom_count: int, top_count: int) -> str:
 def channel_trend_text(ch: dict) -> str:
     """趋势列文案：未过=距突破还差%；已过=距破位还有%。"""
     def one(prefix: str, side: dict, up_state: str) -> str:
+        if side.get("state") == "未知":
+            return f"{prefix}无法确认"
         passed = side.get("state") == up_state
         gap = float(side.get("flip_gap") or 0.0)
         if passed:

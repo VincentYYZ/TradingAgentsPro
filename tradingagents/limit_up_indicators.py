@@ -17,7 +17,7 @@ from tradingagents.xu import indicator_summary, service as xu_service
 from tradingagents.xu.datasource import to_tencent_symbol
 
 _POOLS = ("zt_pool", "zb_pool", "dt_pool", "yzt_pool")
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2
 _CACHE_SECONDS = 24 * 3600
 _ERROR_RETRY_SECONDS = 3600
 _WORKERS = 4

@@ -61,8 +61,8 @@ def test_holdings_rankings_filter_before_selecting_top20(monkeypatch):
     assert all(item["code"].startswith("60") for item in result["holdings"])
 
 
-def test_volume_pool_filters_to_main_board_holdings(monkeypatch):
-    monkeypatch.setattr(service, "saved_portfolio", lambda: {"tokens": ["000001", "300001", "688001"]})
+def test_volume_pool_keeps_all_main_board_stocks(monkeypatch):
+    monkeypatch.setattr(service, "saved_portfolio", lambda: {"tokens": ["000001"]})
     monkeypatch.setattr(service.volume_pool, "pool_industry_stocks", lambda *args: {
         "stocks": [
             {"code": "000001", "market": "深交所主板"},
@@ -72,8 +72,8 @@ def test_volume_pool_filters_to_main_board_holdings(monkeypatch):
         ],
     })
     result = service.volume_pool_industry("测试")
-    assert result["count"] == 1
-    assert [item["code"] for item in result["stocks"]] == ["000001"]
+    assert result["count"] == 2
+    assert [item["code"] for item in result["stocks"]] == ["000001", "600000"]
 
 
 def test_industry_top20_fills_from_all_main_board_and_marks_holdings(monkeypatch):

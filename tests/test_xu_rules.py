@@ -133,13 +133,13 @@ def test_advice_decision_tree():
     b100 = {"status": "100", "corrected": False, "correction_line": 90.0}
     none_b = {"status": "none"}
 
-    assert "结构卖点" in _advice(none_b, top100, ch_red)
-    assert "卖出/离场" in _advice(none_b, top100, ch_green)
-    assert "纠错买回" in _advice(none_b, top_corr, ch_red)
-    assert "★共振买点" in _advice(b100, none_b, ch_red)
-    assert "逆势试错" in _advice(b100, none_b, ch_green)
-    assert "趋势买点/持有" in _advice(none_b, none_b, ch_red)
-    assert "趋势离场/空仓" in _advice(none_b, none_b, ch_green)
+    assert "存续" in _advice(none_b, top100, ch_red)
+    assert "收盘突破 100.00" in _advice(none_b, dict(top100, event="确认"), ch_green)
+    assert "已纠错" in _advice(none_b, top_corr, ch_red)
+    assert "顶底结构并存" in _advice(b100, top100, ch_red)
+    assert "收盘跌破 90.00" in _advice(dict(b100, event="形成"), top_corr, ch_green)
+    assert "无新结构" in _advice(none_b, none_b, ch_red)
+    assert "6成" in _advice(none_b, none_b, dict(ch_green, position="6成"))
 
 
 def test_td_display():
@@ -168,13 +168,13 @@ def test_channel_trend_text():
 
 
 def test_verdict_trend_context():
-    """结构买点：趋势已过 -> ★买入信号；趋势未过 -> ⚠ 逆势试错（含纠错线）。"""
+    """存量结构不因趋势不同而重复提示买入。"""
     closes = np.concatenate([np.full(60, 100.0), np.linspace(100, 80, 30), np.linspace(80, 93, 16),
                              np.linspace(93, 77, 26), np.linspace(77, 90, 22)])
     res = analyze(_df(closes), "趋势支持样本")
     assert res["bottom"]["status"] == "100"
     assert res["channel"]["short"]["state"] == "红"
-    assert "★买入信号" in res["verdict"] and "已过短期趋势" in res["verdict"]
+    assert "存续" in res["verdict"] and "买入信号" not in res["verdict"]
 
     fake = {
         "close": 90.0,
@@ -185,7 +185,8 @@ def test_verdict_trend_context():
     with patch("tradingagents.xu.xu_rules.duokong_channel", return_value=fake):
         res2 = analyze(_df(closes), "逆势样本")
     assert res2["bottom"]["status"] == "100"
-    assert "逆势试错" in res2["verdict"] and "空仓" in res2["verdict"] and "纠错线" in res2["verdict"]
+    assert "存续" in res2["verdict"] and "逆势试错" not in res2["verdict"]
+    assert res2["bottom"]["correction_line"] == res["bottom"]["correction_line"]
 
 
 def test_duokong_channel_states_and_position():

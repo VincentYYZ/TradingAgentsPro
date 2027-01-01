@@ -21,6 +21,7 @@ def summarize(payload: dict | None) -> dict | None:
 
     return {
         "asof": payload.get("asof"), "close": number("close"), "pct": number("pct"),
+        "pct30": number("pct30"), "pct60": number("pct60"), "pct120": number("pct120"),
         "dif": number("dif"), "dea": number("dea"), "bar": number("bar"),
         "bar_color": payload.get("bar_color"), "vol_ratio_5_20": number("vol_ratio_5_20"),
         "above20": flag("above20"), "above60": flag("above60"), "bull": flag("bull"),

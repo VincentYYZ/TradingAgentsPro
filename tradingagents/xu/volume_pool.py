@@ -4,8 +4,8 @@
 规则：每个东财二级行业，取「前一交易日」成交量前 20 的沪深主板可交易股票
 （与大盘看板精选池同一口径：剔除科创/创业板/北交所/ST/停牌）。
 
-定时：后端进程内置循环每天 06:00（Asia/Shanghai）自动执行；也可手动触发
-`POST /v1/xu/volume-pool/refresh` 或运行 `scripts/xu_volume_pool_job.py`。
+定时：后端进程内置循环每天 08:00–20:00（Asia/Shanghai）每 10 分钟自动执行；
+也可手动触发 `POST /v1/xu/volume-pool/refresh` 或运行 `scripts/xu_volume_pool_job.py`。
 
 模型维护：任务完成后调用本地 8000 端口的 OpenAI 兼容模型（.env 的
 TA_BASE_URL / TA_LLM_QUICK，默认 Local_model）生成当日自选股池维护说明，
@@ -19,6 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
+import copy
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -213,32 +214,62 @@ def run_daily_job(cache_dir: Path | None = None, top_n: int = DEFAULT_TOP_N,
             snap = em_industry.load_snapshot(cache, build_if_missing=False)
 
     universe = snap.get("universe") or []
-    codes = [u["code"] for u in universe]
-    vols = _load_prev_day_volumes(cache, codes, prev_date)
+    universe_by_code = {u["code"]: u for u in universe}
+    reuse = (
+        prev_pool.get("date") == prev_date
+        and prev_pool.get("top_n") == top_n
+        and isinstance(prev_pool.get("industries"), dict)
+        and bool(prev_pool.get("codes"))
+    )
+    if reuse:
+        industries = copy.deepcopy(prev_pool["industries"])
+        for item in industries.values():
+            for stock in item.get("stocks") or []:
+                u = universe_by_code.get(stock.get("code"))
+                if not u:
+                    continue
+                stock.update({
+                    "name": u.get("name") or stock.get("name"),
+                    "market": u.get("market") or stock.get("market"),
+                    "mktcap": round(float(u.get("mktcap") or 0), 2),
+                    "amount_wan": round(float(u.get("amount_wan") or 0), 2),
+                    "turnover": round(float(u.get("turnover") or 0), 2),
+                    "price": round(float(u.get("price") or 0), 2),
+                    "pct": round(float(u.get("pct") or 0), 2),
+                })
+    else:
+        codes = [u["code"] for u in universe]
+        vols = _load_prev_day_volumes(cache, codes, prev_date)
 
-    df = pd.DataFrame(universe)
-    if df.empty:
-        raise RuntimeError("东财行业快照为空，无法构建自选股池")
-    df["prev_volume"] = df["code"].map(vols)
-    df = df[df["prev_volume"].notna() & (df["prev_volume"] > 0)].copy()
+        df = pd.DataFrame(universe)
+        if df.empty:
+            raise RuntimeError("东财行业快照为空，无法构建自选股池")
+        df["prev_volume"] = df["code"].map(vols)
+        df = df[df["prev_volume"].notna() & (df["prev_volume"] > 0)].copy()
 
-    industries: dict[str, dict] = {}
-    for ind, g in df.groupby("industry"):
-        g = g.copy()
-        g["rank_vol"] = g["prev_volume"].rank(ascending=False, method="min").astype(int)
-        g["rank_cap"] = g["mktcap"].rank(ascending=False, method="min").astype(int)
-        sel = g.sort_values("prev_volume", ascending=False).head(top_n)
-        stocks = [{
-            "code": r["code"], "name": r["name"], "market": r["market"],
-            "volume": float(r["prev_volume"]), "rank_vol": int(r["rank_vol"]),
-            "rank_cap": int(r["rank_cap"]), "mktcap": round(float(r["mktcap"]), 2),
-            "amount_wan": round(float(r["amount_wan"]), 2),
-            "turnover": round(float(r["turnover"]), 2),
-            "price": round(float(r["price"]), 2), "pct": round(float(r["pct"]), 2),
-        } for _, r in sel.iterrows()]
-        industries[str(ind)] = {"members": int(len(g)), "stocks": stocks}
+        industries: dict[str, dict] = {}
+        for ind, g in df.groupby("industry"):
+            g = g.copy()
+            g["rank_vol"] = g["prev_volume"].rank(ascending=False, method="min").astype(int)
+            g["rank_cap"] = g["mktcap"].rank(ascending=False, method="min").astype(int)
+            sel = g.sort_values("prev_volume", ascending=False).head(top_n)
+            stocks = [{
+                "code": r["code"], "name": r["name"], "market": r["market"],
+                "volume": float(r["prev_volume"]), "rank_vol": int(r["rank_vol"]),
+                "rank_cap": int(r["rank_cap"]), "mktcap": round(float(r["mktcap"]), 2),
+                "amount_wan": round(float(r["amount_wan"]), 2),
+                "turnover": round(float(r["turnover"]), 2),
+                "price": round(float(r["price"]), 2), "pct": round(float(r["pct"]), 2),
+            } for _, r in sel.iterrows()]
+            industries[str(ind)] = {"members": int(len(g)), "stocks": stocks}
 
     all_codes = sorted({s["code"] for v in industries.values() for s in v["stocks"]})
+    same_selection = (
+        prev_pool.get("date") == prev_date
+        and list(prev_pool.get("codes") or []) == all_codes
+    )
+    previous_llm = prev_pool.get("llm") or {}
+    preserve_llm = same_selection and bool(previous_llm.get("ok"))
     history = list(prev_pool.get("history") or [])[-29:]
 
     pool = {
@@ -254,21 +285,22 @@ def run_daily_job(cache_dir: Path | None = None, top_n: int = DEFAULT_TOP_N,
         "stock_count": len(all_codes),
         "codes": all_codes,
         "industries": industries,
-        "llm": {"ok": False, "status": "pending"},
+        "llm": previous_llm if preserve_llm else {"ok": False, "status": "pending"},
         "last_run_date": today,
         "last_attempt_status": "running",
     }
     fp = cache / POOL_NAME
     fp.write_text(json.dumps(pool, ensure_ascii=False), encoding="utf-8")
 
-    if use_llm:
+    if use_llm and not preserve_llm:
         pool["llm"] = llm_maintenance_note(pool, prev_pool)
     pool["last_attempt_status"] = "ok"
-    history.append({
-        "date": pool["date"], "run_date": today, "updated": pool["updated"],
-        "count": pool["count"], "stock_count": pool["stock_count"],
-        "llm_ok": bool((pool.get("llm") or {}).get("ok")),
-    })
+    if not same_selection or not history:
+        history.append({
+            "date": pool["date"], "run_date": today, "updated": pool["updated"],
+            "count": pool["count"], "stock_count": pool["stock_count"],
+            "llm_ok": bool((pool.get("llm") or {}).get("ok")),
+        })
     pool["history"] = history
     fp.write_text(json.dumps(pool, ensure_ascii=False), encoding="utf-8")
     return pool
@@ -295,7 +327,7 @@ def pool_industry_stocks(industry: str, cache_dir: Path | None = None) -> dict:
     pool = load_pool(cache_dir)
     ind = (pool.get("industries") or {}).get(industry)
     if not pool:
-        return {"industry": industry, "date": "", "stocks": [], "error": "自选股池尚未生成（每天 06:00 自动更新）"}
+        return {"industry": industry, "date": "", "stocks": [], "error": "自选股池尚未生成（每天 08:00–20:00 每10分钟自动更新）"}
     if ind is None:
         return {"industry": industry, "date": pool.get("date"), "stocks": [], "error": "该行业暂无自选股池数据"}
     return {

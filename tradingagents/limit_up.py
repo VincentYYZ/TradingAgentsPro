@@ -3,7 +3,7 @@
 
 数据源：push2ex.eastmoney.com（东财涨停板行情中心，四池）
 存储：<repo>/data_cache_limit_up/daily/YYYY-MM-DD.json + history.json
-定时：后端每天 16:30（Asia/Shanghai，交易日）自动统计当日并写入缓存；
+定时：后端交易日 08:00–20:00（Asia/Shanghai）每 10 分钟自动统计当日并写入缓存；
       也可通过 POST /v1/limit-up/refresh 手动触发 / 回补历史。
 """
 from __future__ import annotations
@@ -324,7 +324,7 @@ def overview(date: str | None = None) -> dict:
         return {
             "date": date or "", "updated": "", "stats": {}, "zt_pool": [], "zb_pool": [],
             "dt_pool": [], "yzt_pool": [], "history": history(120), "dates": dates,
-            "error": "暂无涨停统计数据（每天 16:30 自动统计，或点击刷新）",
+            "error": "暂无涨停统计数据（交易日 08:00–20:00 每 10 分钟自动统计，或点击刷新）",
         }
     return {
         **snap,

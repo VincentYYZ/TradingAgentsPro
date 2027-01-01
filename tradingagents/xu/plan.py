@@ -7,7 +7,7 @@ from math import floor, isfinite
 import numpy as np
 import pandas as pd
 
-from .xu_rules import active_structure, analyze, dunhua_nine
+from .xu_rules import active_structure, analyze, display_status, dunhua_nine
 
 
 def rank_sectors(series: dict, dates: list[str], strong: bool, limit: int) -> list[dict]:
@@ -44,7 +44,7 @@ def screen_stock(df: pd.DataFrame, r: dict, strong: bool, days: int) -> dict:
     change = round(float(last / close[-days - 1] - 1) * 100, 2)
     short = r["channel"]["short"]
     red = short["state"] == "红"
-    flip = red and short["since_date"] == r["asof"]
+    flip = red and short["changed"]
     bottom = r["bottom"]
     reasons = []
     signal = False
@@ -54,12 +54,13 @@ def screen_stock(df: pd.DataFrame, r: dict, strong: bool, days: int) -> dict:
         width = high / float(box["low"].min()) - 1
         rising = close[-21] > close[-41]
         large = last >= opening * 1.03
-        if rising and width <= 0.10:
+        if red and rising and width <= 0.10:
             breakout = last > high and large
             reasons.append(f"横盘振幅 {width:.1%}，{'大阳突破' if breakout else '待突破'}")
             signal = breakout
         averages = [float(np.mean(close[-n:])) for n in (5, 10, 20, 30)]
-        spread = max(averages) / min(averages) - 1
+        before = [float(np.mean(close[-n-1:-1])) for n in (5, 10, 20, 30)]
+        spread = max(before) / min(before) - 1
         if red and close[-31:-1].mean() > close[-51:-21].mean() and spread <= 0.03:
             crossed = large and opening < min(averages) and last > max(averages)
             reasons.append(f"四均线间距 {spread:.1%}，{'一阳穿线' if crossed else '待穿线'}")
@@ -68,19 +69,21 @@ def screen_stock(df: pd.DataFrame, r: dict, strong: bool, days: int) -> dict:
             reasons.append("当日突破短期趋势")
             signal = True
     else:
-        segment = close[-days - 1:]
+        window = close[-days - 1:]
+        peak = int(np.argmax(window))
+        segment = window[peak:]
+        drawdown = float(last / segment[0] - 1)
         distance = np.abs(np.diff(segment)).sum()
         smooth = (segment[0] - last) / distance if distance else 0
         volume_ratio = r["vol_ratio_5_20"]
-        if change <= -15 and smooth >= 0.45 and volume_ratio is not None and volume_ratio < 1:
-            reasons.append(f"缩量超跌，流畅度 {smooth:.0%}，量比 {volume_ratio:.2f}")
+        if drawdown <= -0.15 and smooth >= 0.45 and volume_ratio is not None and volume_ratio < 1:
+            reasons.append(f"缩量超跌，距区间收盘高点 {drawdown:.1%}，流畅度 {smooth:.0%}，5/20均量比 {volume_ratio:.2f}")
         if active_structure(bottom):
-            reasons.append(f"底部结构 {bottom['status']}%")
-            signal = (bottom.get("turn_date") or bottom.get("golden_date")) == r["asof"]
+            reasons.append(f"底部结构 {bottom['status']}%（{bottom['turn_date']} 转折，{bottom['event'] or '存续'}）")
+            signal = bottom["event"] == "形成"
         elif dunhua_nine(bottom, r["td_bottom"]):
-            reasons.append("底部钝化加9")
-            signal = True
-        elif bottom["status"] == "dunhua":
+            reasons.append("底部钝化加9，需复核指数与分时")
+        elif display_status(bottom) == "dunhua":
             reasons.append("底部钝化，待转折")
         if flip and reasons:
             reasons.append("当日突破短期趋势")
@@ -124,8 +127,12 @@ def check_holding(position: dict, df: pd.DataFrame, r: dict, benchmark: dict) ->
     short = r["channel"]["short"]
     if gain > 0:
         if short["state"] == "红" and (top := _top_signal(r)):
-            exits.append(f"盈利且{top}")
-        elif short["state"] == "绿" and short["since_date"] == r["asof"]:
+            turn = r["top"].get("turn_date")
+            if active_structure(r["top"]) and (not entry or not turn or turn <= entry):
+                notes.append("顶部转折未确认晚于入场，人工复核")
+            else:
+                exits.append(f"盈利且{top}")
+        elif short["state"] == "绿" and short["changed"]:
             exits.append("盈利中跌破短期趋势")
     locked = _one_price(df) and last < df["close"].iat[-2]
     if locked:
@@ -194,6 +201,8 @@ def build_plan(index: pd.DataFrame, market: dict, sectors: list[dict], universe:
     benchmark = dict(zip(dates, index["close"].tolist()))
     ch = market["channel"]
     strong = ch["short"]["state"] == "红"
+    if ch["position_pct"] is None:
+        raise ValueError("通道状态未确认，不能推算大盘仓位")
     cap = min(ceiling, ch["position_pct"] * 100 if report_pct is None else report_pct)
     pause = warning or _top_signal(market)
     by_code = {p["code"]: p for p in positions}
@@ -213,7 +222,7 @@ def build_plan(index: pd.DataFrame, market: dict, sectors: list[dict], universe:
         if position:
             risk = check_holding(position, df, r, benchmark)
             holdings.append({**base, **position, **risk, "missing": not item["industry"]})
-        if item["selected"]:
+        if item["selected"] and "ST" not in item["name"].upper():
             if not df["date"].iloc[-days - 1:].reset_index(drop=True).equals(
                 index["date"].iloc[-days - 1:].reset_index(drop=True)
             ):

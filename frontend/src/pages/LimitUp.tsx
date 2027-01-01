@@ -52,7 +52,7 @@ const TABS: Array<{ key: TabKey; label: string }> = [
     { key: 'yzt', label: '昨日涨停今日表现' },
 ]
 
-const INDICATOR_HEADERS = ['指标日', '复权收盘', '底部', '顶部', '趋势', '仓位', '九转', '路径', '建议', '量比', 'DIF', '纠错线', '级别']
+const INDICATOR_HEADERS = ['指标日', '复权收盘', '底部', '顶部', '趋势', '模型基准', '九转', '路径', '观察', '5/20均量比', 'DIF', '纠错线', '级别']
 
 function groupPoolByIndustry(pool: LimitUpStock[]) {
     const groups = new Map<string, LimitUpStock[]>()
@@ -424,7 +424,7 @@ export default function LimitUp() {
                     <Flame className="w-5 h-5 text-rose-500" />
                     <div>
                         <h1 className="text-xl font-semibold text-slate-900 dark:text-slate-100">涨停统计</h1>
-                        <div className="text-xs text-slate-400">仅统计沪深主板 · 每日 16:30 自动统计 · 涨停 / 炸板 / 跌停 / 昨日涨停表现 · 点击股票查看近一个月日线</div>
+                        <div className="text-xs text-slate-400">仅统计沪深主板 · 交易日 08:00–20:00 每 10 分钟自动统计 · 涨停 / 炸板 / 跌停 / 昨日涨停表现 · 点击股票查看近一个月日线</div>
                     </div>
                 </div>
                 <div className="flex items-center gap-2">

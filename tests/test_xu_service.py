@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """xu 业务层测试：持仓 token 解析 / 组合分析 / 回测截止日（mock 数据，离线可跑）。"""
 import json
+import os
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -66,6 +68,19 @@ def test_portfolio_analysis_shape():
     assert item["position"] in ("满仓", "6成", "4成", "空仓")
     assert item["short_state"] in ("红", "绿")
     assert item["long_state"] in ("粉", "蓝")
+    closes = _make_kline()["close"]
+    assert item["pct30"] == pytest.approx((closes.iloc[-1] / closes.iloc[-31] - 1) * 100, abs=0.01)
+    assert item["pct60"] == pytest.approx((closes.iloc[-1] / closes.iloc[-61] - 1) * 100, abs=0.01)
+    assert item["pct120"] is None
+
+
+def test_indicator_summary_keeps_period_returns():
+    from tradingagents.xu.indicator_summary import summarize
+
+    out = summarize({"asof": "2026-12-30", "close": 10, "pct30": -12.5, "pct60": None})
+    assert out["pct30"] == -12.5
+    assert out["pct60"] is None
+    assert out["pct120"] is None
 
 
 def test_saved_portfolio(tmp_path):
@@ -269,6 +284,23 @@ def test_qfq_separate_cache_and_no_raw_substitution(tmp_path, monkeypatch):
         datasource.fetch_kline("sz002594", qfq=True)
     del node["qfqday"]
     assert datasource.fetch_kline("sz002594", qfq=True)["close"].iat[0] == 100
+
+
+def test_qfq_cache_without_intraday_bar_refreshes_after_close(tmp_path, monkeypatch):
+    fp = tmp_path / "sz002594_qfqday.csv"
+    pd.DataFrame({"date": ["2026-12-30"], "close": [77.93]}).to_csv(fp, index=False)
+    tz = datasource.CN_TZ
+    noon = datetime(2026, 12, 31, 12, tzinfo=tz).timestamp()
+    closed = datetime(2026, 12, 31, 15, 6, tzinfo=tz).timestamp()
+    os.utime(fp, (noon, noon))
+    updated = pd.DataFrame({"date": pd.to_datetime(["2026-12-30", "2026-12-31"]), "close": [77.93, 78.43]})
+    with patch.object(datasource, "fetch_kline", return_value=updated) as fetch:
+        monkeypatch.setattr(datasource.time, "time", lambda: noon + 60)
+        assert datasource.cached_kline("sz002594", "day", 1, tmp_path, qfq=True)["close"].iat[-1] == 77.93
+        fetch.assert_not_called()
+        monkeypatch.setattr(datasource.time, "time", lambda: closed)
+        assert datasource.cached_kline("sz002594", "day", 1, tmp_path, qfq=True)["close"].iat[-1] == 78.43
+        fetch.assert_called_once_with("sz002594", "day", 1, qfq=True)
 
 
 def test_simulate_rules():
